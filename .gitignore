@@ -13,6 +13,10 @@ __pycache__/
 # Rust（实验分支已移除）
 /signer-rs/target/
 
+# Java 签名服务构建产物与未使用的 APK
+/signer-java/target/
+/signer-java/src/main/resources/**/*.apk
+
 # 编译产物
 /fanqieweb
 /server

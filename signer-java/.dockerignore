@@ -1,0 +1,8 @@
+# Maven 构建产物，镜像内重新构建
+target
+
+# IDE 与本地文件
+.idea
+*.iml
+.DS_Store
+*.log

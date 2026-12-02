@@ -1,25 +1,25 @@
-# 用本文件夹里的代码构建并运行番茄阅读器（模板文件）
+# 用本文件夹里的代码本地构建并运行番茄阅读器（含 unidbg 签名服务，模板文件）
 #
 # 首次使用请先复制为本地 compose.yaml（已加入 .gitignore，后续 git pull 不会校验或覆盖本地修改）：
 #   cp compose.example.yaml compose.yaml
 #
-# 如需绑定自备的 unidbg 签名服务（兼容社区 unidbg / fqnovel-unidbg 接口，非本仓库原创或分发内容）：
-#   1) 将下方 signer 服务的 image 替换为你的自备镜像，或取消注释 build 指向你本地的签名服务构建目录；
-#   2) signer 仅在容器内部网络 fanqie 监听 9999，不向宿主机暴露端口，fanqieweb 默认优先通过 http://signer:9999 调用。
-# 如仅用内置纯算（不部署 signer）：删掉 signer 服务与 depends_on，并注释 FQ_SIGN_SERVICE 即可。
+# 默认编排说明：
+#   1) signer 从本目录 ./signer-java 本地构建，仅在容器内部网络 fanqie 监听 9999，不向宿主机暴露端口；
+#   2) fanqieweb 对外仅开放 8080，默认优先通过内部地址 http://signer:9999 调用签名/正文服务，异常时自动回退本地纯算；
+#   3) 如需仅用内置纯算（不部署 signer）：删掉 signer 服务与 depends_on，并注释 FQ_SIGN_SERVICE 即可。
 #
-# 启动：docker compose up -d --build
+# 启动（首次或更新代码后自动本地构建）：docker compose up -d --build
 # 停止：docker compose down
 # 查看状态：docker compose ps
 # 日志：docker compose logs -f
 
 services:
-  # unidbg 签名服务（自备镜像或源码，仅内部网络可达，不映射到宿主机端口）
+  # unidbg 签名服务：从 ./signer-java 本地构建，仅内部网络可达，不映射到宿主机端口
   signer:
-    # build:
-    #   context: ./signer-java
-    #   dockerfile: Dockerfile
-    image: ${FQ_SIGNER_IMAGE:-fanqieweb-signer:local}
+    build:
+      context: ./signer-java
+      dockerfile: Dockerfile
+    image: fanqieweb-signer:local
     container_name: fanqieweb-signer
     restart: unless-stopped
     networks:

@@ -12,21 +12,19 @@
    仓库内只包含映射结果，不包含任何字体文件本体，也不包含混淆字体本体。
    如需重新生成，请自行下载思源黑体并遵守其 OFL 许可。
 
-3. unidbg 远程签名服务对接（接口协议借鉴，非本项目原创或分发内容）
-   internal/fqapi/signer/remote.go 与 internal/fqapi/novelservice.go 所对接的
-   unidbg HTTP 服务接口规范并非本项目原创，而是借鉴并兼容社区围绕以下开源项目
-   形成的接口方案：
+3. signer-java/ 与 unidbg 签名服务对接（借鉴自第三方开源项目，非本项目原创）
+   signer-java/（独立 Java 签名服务）以及 internal/fqapi/signer/remote.go、
+   internal/fqapi/novelservice.go 的接口方案并非本项目原创，而是基于或借鉴以下开源项目：
    - unidbg（Android/iOS 原生库模拟执行框架）：https://github.com/zhkl0228/unidbg
    - fqnovel-unidbg 等社区开源实现（基于 unidbg 封装的签名与正文 HTTP 服务）
 
-   本仓库仅包含 Go 侧 HTTP 客户端对接代码与容器编排模板，不包含、不打包、不分发
-   unidbg / fqnovel-unidbg 的源码、镜像或二进制文件，也不包含任何官方 APK、
-   原生库（.so）或证书。如需启用该可选签名服务，使用者须自行获取、部署并独立遵守
-   对应上游开源许可及相关法律法规。
+   signer-java/ 仅用于本地学习与技术研究，可通过 Docker Compose 在本机或自有服务器上本地构建。
+   其中运行期所需的第三方二进制资源（signer-java/src/main/resources/ 下的 .so / .bin 文件）
+   版权及一切权利均归各自权利人所有，本项目不主张任何权利，也不保证其再分发许可；使用者须自行
+   评估合规性并承担全部责任，如不需要可直接移除 signer-java/ 并仅使用内置纯算模式。
 
 4. 本仓库不包含的内容
-   - 任何官方 APK、原生库（.so）、证书文件或字体文件
-   - 任何 unidbg / fqnovel-unidbg 签名服务的源码、编译产物或预构建镜像
+   - 任何官方安装包（APK）、证书文件或字体文件
    - 任何作品正文、图片、音频或用户数据
 
 5. 声明
