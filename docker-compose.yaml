@@ -29,6 +29,8 @@ services:
       FQ_POOL_SIZE: "3"
       # 旧版单设备文件，仅在设备池为空时用于迁移
       FQ_DEVICE_FILE: /app/session/device.json
+      # unidbg 签名服务（可选）：侧车跑在宿主机上时用 host.docker.internal
+      # FQ_SIGN_SERVICE: http://host.docker.internal:9999
     volumes:
       # 字体映射表：挂载后可以直接改宿主机的 data/font_map.json
       - ./data:/app/data:ro

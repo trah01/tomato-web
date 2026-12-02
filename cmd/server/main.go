@@ -37,6 +37,11 @@ type server struct {
 	// 设备池：多台匿名设备轮换，403/风控时换设备重试
 	pool *fqapi.DevicePool
 
+	// unidbg 签名/正文服务（可选）：连上后正文优先走它，签名也更完整
+	signURL       string
+	signConnected bool
+	novel         *fqapi.NovelService
+
 	// 站点设置（访问密码、两步验证、番茄账号绑定方式）
 	settings      *sitesettings.Settings
 	deviceFile    string
@@ -61,13 +66,41 @@ func main() {
 		deviceFile   = flag.String("device-file", envOr("FQ_DEVICE_FILE", "data/device.json"), "旧版单设备身份路径（仅用于迁移到设备池）")
 		devicePool   = flag.String("device-pool", envOr("FQ_DEVICE_POOL", "data/device_pool.json"), "设备池保存路径（为空则退化为单设备模式）")
 		poolSize     = flag.Int("pool-size", envOrInt("FQ_POOL_SIZE", fqapi.DefaultPoolSize), "设备池槽位数")
+		signService  = flag.String("sign-service", envOr("FQ_SIGN_SERVICE", ""), "unidbg 签名服务地址，如 http://127.0.0.1:9999")
+		novelService = flag.String("novel-service", envOr("FQ_NOVEL_SERVICE", ""), "unidbg 正文服务地址，默认复用 sign-service")
 	)
 	flag.Parse()
 
 	logger := log.New(os.Stdout, "[fanqie] ", log.LstdFlags|log.Lmsgprefix)
 
-	// 签名全部在本地纯算完成，不依赖任何外部签名服务。
-	api := fqapi.New(fqapi.Options{Timeout: *timeout, Signer: fqapi.NewPureSigner()})
+	// 两条签名路：本地纯算 与 unidbg 签名服务，互为保底。
+	//
+	// 纯算只覆盖 x-argus / x-ladon / x-khronos / x-ss-stub，缺 libmetasec_ml.so
+	// 产出的 x-helios / x-medusa，命中风控的概率更高。配置了签名服务就优先用它，
+	// 服务不可达或没给出签名时自动退回纯算。
+	pureSigner := fqapi.NewPureSigner()
+	signer := fqapi.Signer(pureSigner)
+	var remoteSigner *fqapi.RemoteSigner
+	if *signService != "" {
+		rs := fqapi.NewRemoteSigner(*signService, 30*time.Second)
+		hctx, hcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := rs.Health(hctx); err != nil {
+			logger.Printf("签名服务不可用（%v），继续只用纯算", err)
+		} else {
+			remoteSigner = rs
+			signer = &fqapi.FallbackSigner{Primary: rs, Fallback: pureSigner}
+			logger.Printf("签名服务已连接: %s（签名优先走 unidbg，失败自动回退纯算）", *signService)
+		}
+		hcancel()
+	}
+	api := fqapi.New(fqapi.Options{Timeout: *timeout, Signer: signer})
+
+	// 正文服务：整章由侧车完成取数、解密与去混淆，是纯算通道被风控时的替代。
+	var novel *fqapi.NovelService
+	novelAddr := firstNonEmpty(*novelService, *signService)
+	if novelAddr != "" && (remoteSigner != nil || *novelService != "") {
+		novel = fqapi.NewNovelService(novelAddr, 90*time.Second)
+	}
 
 	// 设备池：复用已注册的设备身份，池子为空时注册第一台。
 	//
@@ -84,6 +117,29 @@ func main() {
 			logger.Printf("旧设备身份迁移失败: %v", err)
 		}
 		api.UsePool(pool)
+
+		// 设备池真的换了设备时，把新身份推给签名服务，让它一起换。
+		if novel != nil {
+			pool.SetOnSwitch(func(st *fqapi.DeviceState) {
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				err := novel.UpdateDevice(ctx, fqapi.SignerDevice{
+					DeviceID:    st.DeviceID,
+					InstallID:   st.InstallID,
+					CDID:        st.CDID,
+					DeviceBrand: st.Brand,
+					DeviceType:  st.Model,
+					OSVersion:   st.OSVersion,
+					Resolution:  st.Resolution,
+					DPI:         st.DPI,
+				})
+				if err != nil {
+					logger.Printf("同步设备到签名服务失败: %v", err)
+					return
+				}
+				logger.Printf("已把设备 %s 同步到签名服务", st.DeviceID)
+			})
+		}
 
 		// 注册要联网，放到后台：注册慢或失败不该拖住服务启动。
 		// 首个取正文请求会通过 bootstrapPoolDevice 再补一次。
@@ -131,6 +187,10 @@ func main() {
 		MaxEntries: 300,
 		Logger:     logger.Printf,
 	})
+	if novel != nil {
+		pf.SetNovel(novel)
+		logger.Printf("正文通道: 优先 unidbg 正文服务（%s），失败回退纯算", novelAddr)
+	}
 	windowLabel := "只取当前章"
 	if *pfWindow > 0 {
 		windowLabel = "前后 " + strconv.Itoa(*pfWindow) + " 章"
@@ -147,6 +207,11 @@ func main() {
 		loginGuard: newLoginGuard(),
 		deviceFile: *deviceFile,
 		pool:       pool,
+		signURL:    *signService,
+		novel:      novel,
+	}
+	if remoteSigner != nil {
+		srv.signConnected = true
 	}
 
 	// 站点设置：访问密码、两步验证、番茄账号绑定方式
@@ -262,6 +327,7 @@ func (s *server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/device/pool/rotate", s.handleDevicePoolRotate)
 	mux.HandleFunc("/api/device/pool/refill", s.handleDevicePoolRefill)
 	mux.HandleFunc("/api/device/pool/reset", s.handleDevicePoolReset)
+	mux.HandleFunc("/api/sign/status", s.handleSignStatus)
 	mux.HandleFunc("/api/font/reload", s.handleFontReload)
 	mux.HandleFunc("/api/prefetch", s.handlePrefetch)
 	mux.HandleFunc("/api/prefetch/status", s.handlePrefetchStatus)
@@ -284,6 +350,12 @@ func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if dev != nil {
 		resp["deviceId"] = dev.DeviceID
 		resp["installId"] = dev.InstallID
+	}
+	resp["signer"] = map[string]any{
+		"pure":       true,
+		"unidbg":     s.signConnected,
+		"serviceURL": s.signURL,
+		"novel":      s.novel != nil,
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

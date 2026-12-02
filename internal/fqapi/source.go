@@ -8,9 +8,10 @@ import (
 
 // 正文来源标识（返回给前端展示与排障用）。
 const (
-	SourcePureSign   = "pure-sign"   // 纯算签名 + App 内容接口
-	SourceAppChannel = "app-channel" // 同一条 App 接口，走另一组参数
-	SourceWebChannel = "web-channel" // 网页接口（免签）
+	SourceNovelService = "novel-service" // unidbg 正文服务（签名齐全）
+	SourcePureSign     = "pure-sign"     // 纯算签名 + App 内容接口
+	SourceAppChannel   = "app-channel"   // 同一条 App 接口，走另一组参数
+	SourceWebChannel   = "web-channel"   // 网页接口（免签）
 )
 
 // previewLimit 是网页通道对锁定章节返回的预览字数上限。
@@ -21,12 +22,18 @@ const previewLimit = 120
 // 顺序：纯算签名通道 → App 接口备用参数 → 网页免签通道。
 type ChapterSource struct {
 	Local   *Client
+	Novel   *NovelService
 	Decoder interface{ Decode(string) string }
 }
 
 // NewChapterSource 创建取章器。local 为空时只做清洗不做取数。
 func NewChapterSource(local *Client, decoder interface{ Decode(string) string }) *ChapterSource {
 	return &ChapterSource{Local: local, Decoder: decoder}
+}
+
+// SetNovel 挂上 unidbg 正文服务通道；传 nil 取消。
+func (cs *ChapterSource) SetNovel(n *NovelService) {
+	cs.Novel = n
 }
 
 // SourceError 汇总所有通道的失败原因，并标记是否命中番茄风控限流。
@@ -86,13 +93,33 @@ func blockedResponse(err error) bool {
 }
 
 // Fetch 依次尝试各通道，返回已解密、已做字体还原的正文与来源。
+//
+// unidbg 正文服务排在第一位：它签名齐全，命中风控的概率明显低于本地纯算；
+// 服务不可用或返回空正文时，再按纯算 → 批量 → 网页的顺序回退。
 func (cs *ChapterSource) Fetch(ctx context.Context, bookID, itemID string) (string, string, error) {
 	fail := &SourceError{}
-	if cs.Local == nil {
+	if cs.Local == nil && cs.Novel == nil {
 		return "", "", &SourceError{Reasons: []string{"未配置数据源"}}
 	}
 
-	// 1) 纯算签名通道
+	// 1) unidbg 正文服务（签名齐全）
+	if cs.Novel != nil {
+		res, err := cs.Novel.FetchChapter(ctx, bookID, itemID)
+		switch {
+		case err != nil:
+			fail.Reasons = append(fail.Reasons, "正文服务: "+err.Error())
+			fail.RateLimited = fail.RateLimited || blockedResponse(err)
+		case strings.TrimSpace(res.Content) == "":
+			fail.Reasons = append(fail.Reasons, "正文服务: 正文为空")
+		default:
+			return cs.decode(res.Content), SourceNovelService, nil
+		}
+	}
+	if cs.Local == nil {
+		return "", "", fail
+	}
+
+	// 2) 纯算签名通道
 	html, err := cs.Local.FetchContentPure(ctx, bookID, itemID)
 	switch {
 	case err != nil:
@@ -104,7 +131,7 @@ func (cs *ChapterSource) Fetch(ctx context.Context, bookID, itemID string) (stri
 		return cs.decode(CleanContent(html)), SourcePureSign, nil
 	}
 
-	// 2) App 接口备用参数（同一套签名，换 book_id / 批量端点）
+	// 3) App 接口备用参数（同一套签名，换 book_id / 批量端点）
 	if key := cs.Local.ContentKey(); key != "" {
 		ciphers, err := cs.Local.BatchFull(ctx, []string{itemID}, bookID)
 		if err != nil {
@@ -117,7 +144,7 @@ func (cs *ChapterSource) Fetch(ctx context.Context, bookID, itemID string) (stri
 		}
 	}
 
-	// 3) 网页接口，免签，但锁定章节只有预览
+	// 4) 网页接口，免签，但锁定章节只有预览
 	html, locked, err := cs.Local.WebChapter(ctx, itemID)
 	switch {
 	case err != nil:
@@ -135,17 +162,75 @@ func (cs *ChapterSource) Fetch(ctx context.Context, bookID, itemID string) (stri
 	return "", "", fail
 }
 
-// FetchBatch 用批量端点一次取多章，返回「itemId → 已清洗正文」。
+// FetchBatch 批量取章，返回「itemId → 已清洗正文」与该批正文的主要来源。
 //
-// 只走 batch_full（一次请求拿多章），失败由调用方回退到逐章 Fetch。
-// 这样连续看几章时上游请求数从 N 次降到 1 次，也更容易落在限流阈值内。
-func (cs *ChapterSource) FetchBatch(ctx context.Context, bookID string, itemIDs []string) (map[string]string, error) {
-	if cs.Local == nil {
-		return nil, &SourceError{Reasons: []string{"未配置数据源"}}
-	}
+// unidbg 正文服务没有批量端点，只能逐章取；取到的先收下，剩下的再用
+// batch_full 一次拿回。这样连续看几章时上游请求数仍然可控。
+func (cs *ChapterSource) FetchBatch(ctx context.Context, bookID string, itemIDs []string) (map[string]string, string, error) {
 	if len(itemIDs) == 0 {
-		return map[string]string{}, nil
+		return map[string]string{}, SourceAppChannel, nil
 	}
+	if cs.Local == nil && cs.Novel == nil {
+		return nil, "", &SourceError{Reasons: []string{"未配置数据源"}}
+	}
+
+	out := make(map[string]string, len(itemIDs))
+	fail := &SourceError{}
+	source := ""
+
+	// 1) unidbg 正文服务逐章取
+	if cs.Novel != nil {
+		for _, id := range itemIDs {
+			res, err := cs.Novel.FetchChapter(ctx, bookID, id)
+			if err != nil {
+				fail.Reasons = append(fail.Reasons, "正文服务: "+err.Error())
+				fail.RateLimited = fail.RateLimited || blockedResponse(err)
+				continue
+			}
+			text := cs.decode(res.Content)
+			if strings.TrimSpace(text) == "" {
+				continue
+			}
+			out[id] = text
+			source = SourceNovelService
+		}
+	}
+
+	// 2) 剩下的走 batch_full
+	if cs.Local != nil {
+		missing := make([]string, 0, len(itemIDs))
+		for _, id := range itemIDs {
+			if _, ok := out[id]; !ok {
+				missing = append(missing, id)
+			}
+		}
+		if len(missing) > 0 {
+			got, err := cs.fetchBatchLocal(ctx, bookID, missing)
+			if err != nil {
+				fail.Reasons = append(fail.Reasons, "批量通道: "+err.Error())
+				fail.RateLimited = fail.RateLimited || blockedResponse(err)
+			} else {
+				for id, text := range got {
+					out[id] = text
+					if source == "" {
+						source = SourceAppChannel
+					}
+				}
+			}
+		}
+	}
+
+	if len(out) == 0 {
+		if len(fail.Reasons) == 0 {
+			fail.Reasons = append(fail.Reasons, "批量接口未返回可用正文")
+		}
+		return nil, "", fail
+	}
+	return out, source, nil
+}
+
+// fetchBatchLocal 用 batch_full 一次取多章并解密。
+func (cs *ChapterSource) fetchBatchLocal(ctx context.Context, bookID string, itemIDs []string) (map[string]string, error) {
 	if err := cs.Local.EnsureKeyPure(ctx); err != nil {
 		return nil, err
 	}

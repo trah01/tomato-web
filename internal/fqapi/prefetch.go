@@ -78,6 +78,11 @@ type PrefetchOptions struct {
 	Logger     func(format string, args ...any)
 }
 
+// SetNovel 挂上 unidbg 正文服务通道；应在开始取章前调用（传 nil 取消）。
+func (p *PrefetchCache) SetNovel(n *NovelService) {
+	p.source.SetNovel(n)
+}
+
 // NewPrefetchCache 创建取章缓存。
 func NewPrefetchCache(local *Client, decoder interface{ Decode(string) string }, opt PrefetchOptions) *PrefetchCache {
 	if opt.Workers <= 0 {
@@ -397,7 +402,7 @@ func (p *PrefetchCache) process(j prefetchJob) {
 		}
 		p.waitTurn()
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-		got, err := p.source.FetchBatch(ctx, j.bookID, ids)
+		got, batchSource, err := p.source.FetchBatch(ctx, j.bookID, ids)
 		cancel()
 
 		if err != nil {
@@ -409,7 +414,7 @@ func (p *PrefetchCache) process(j prefetchJob) {
 		}
 		for _, ch := range todo {
 			if text, ok := got[ch.ItemID]; ok {
-				p.finish(j.bookID, ch, text, SourceAppChannel, nil)
+				p.finish(j.bookID, ch, text, batchSource, nil)
 			}
 		}
 		// 批量里没回来的章节再逐章试一次

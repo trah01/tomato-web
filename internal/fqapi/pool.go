@@ -96,6 +96,9 @@ type DevicePool struct {
 	provision func(ctx context.Context) (*PoolSlot, error)
 	// activate 把设备设为当前设备并申请内容密钥，测试可替换。
 	activateFn func(ctx context.Context, st *DeviceState) error
+	// onSwitch 在「真的换了设备」之后回调（初始注册不触发），
+	// 用于把新设备同步给 unidbg 签名服务。
+	onSwitch func(st *DeviceState)
 
 	mu         sync.Mutex // 保护 state / unverified
 	opMu       sync.Mutex // 串行化注册、补员、重置
@@ -133,6 +136,27 @@ func (p *DevicePool) SetLogger(fn func(format string, args ...any)) {
 	if fn != nil {
 		p.logf = fn
 	}
+}
+
+// SetOnSwitch 注册「换设备成功」回调。
+//
+// 初始注册与启动复用不触发，只在 Rotate / SwitchTo / Refill 真的切了设备后调用，
+// 便于把新设备同步给 unidbg 签名服务。
+func (p *DevicePool) SetOnSwitch(fn func(st *DeviceState)) {
+	p.mu.Lock()
+	p.onSwitch = fn
+	p.mu.Unlock()
+}
+
+// notifySwitch 在切换成功后通知订阅者（不持锁回调，避免阻塞状态读写）。
+func (p *DevicePool) notifySwitch(st *DeviceState) {
+	p.mu.Lock()
+	fn := p.onSwitch
+	p.mu.Unlock()
+	if fn == nil || st == nil {
+		return
+	}
+	fn(st)
 }
 
 func (p *DevicePool) log(format string, args ...any) {
@@ -612,6 +636,7 @@ func (p *DevicePool) Rotate(ctx context.Context, reason string) (bool, error) {
 	if err := p.activate(ctx, &st); err != nil {
 		return true, err
 	}
+	p.notifySwitch(&st)
 	return true, nil
 }
 
@@ -635,7 +660,11 @@ func (p *DevicePool) SwitchTo(ctx context.Context, index int) error {
 	p.mu.Unlock()
 
 	p.log("设备池: 手动切换到槽 %d（%s）", index, st.DeviceID)
-	return p.activate(ctx, &st)
+	if err := p.activate(ctx, &st); err != nil {
+		return err
+	}
+	p.notifySwitch(&st)
+	return nil
 }
 
 // Refill 在指定槽位重新注册一台设备（替换 dead 设备）。

@@ -18,6 +18,7 @@
 - **账号（可选）**：扫码登录自己的番茄账号，同步书架和阅读进度
 - **站点设置**：访问密码、两步验证、番茄账号存在哪里
 - **设备池**：同时维护几台匿名设备，取正文命中 403 或风控空响应时自动换一台重试
+- **两种签名**：默认本地纯算，也可以接上 unidbg 签名服务拿更完整的签名；服务不可用时自动退回纯算
 
 ---
 
@@ -131,6 +132,48 @@ go run ./cmd/server -addr :8080
 
 ---
 
+## 两种签名方式
+
+番茄 App 的请求带多层签名头（`x-gorgon`、`x-argus`、`x-ladon`、`x-khronos`、`x-helios`、`x-medusa`）。本项目支持两条路：
+
+| 方式 | 怎么算 | 特点 |
+| --- | --- | --- |
+| **纯算（默认）** | `internal/fqsign` 本地计算，不需要任何外部进程 | 部署最简单；只覆盖部分签名头，风控阈值更低 |
+| **unidbg 签名服务** | 本机跑一个 Java 侧车，模拟 `libmetasec_ml.so` 产出完整签名 | 签名齐全、命中风控概率更低；需要 JDK 与官方 `.so`（自备） |
+
+配置方式：把侧车地址填给本服务即可，不需要改其它东西。
+
+```bash
+go run ./cmd/server -addr :8080 -sign-service http://127.0.0.1:9999
+# 或
+FQ_SIGN_SERVICE=http://127.0.0.1:9999 ./start.sh
+```
+
+连上之后：
+
+- 取正文优先走侧车的 `/api/fqnovel/chapter/...`（整章由侧车完成签名、拉取、解密与去混淆），失败再回到纯算 → 批量 → 网页通道
+- 本服务自己发的签名请求优先用侧车签名，侧车没给出签名时自动退回纯算
+- 设备池换设备时，会把新设备推给侧车，让两边同步切换
+- 侧车不可达时完全按纯算运行，不影响启动
+
+侧车需要实现这几个端点（`fanqieweb/signer-java` 或 `fqnovel-unidbg` 均可）：
+
+```
+GET  /api/fq-signature/health
+POST /api/fq-signature/generateSignatureWithMap
+POST /api/fq-signature/generateSignature
+GET  /api/fqnovel/chapter/{bookId}/{chapterId}
+POST /api/device
+```
+
+当前签名状态可以看：
+
+```bash
+curl -s http://127.0.0.1:8080/api/sign/status
+```
+
+---
+
 ## 配置（一般不用改）
 
 | 参数 | 环境变量 | 默认值 | 说明 |
@@ -146,6 +189,8 @@ go run ./cmd/server -addr :8080
 | `-device-pool` | `FQ_DEVICE_POOL` | `data/device_pool.json` | 设备池保存位置；留空则退化为旧的单设备模式 |
 | `-pool-size` | `FQ_POOL_SIZE` | `3` | 设备池槽位数（最多 10） |
 | `-device-file` | `FQ_DEVICE_FILE` | `data/device.json` | 旧版单设备身份文件，仅在设备池为空时用于迁移 |
+| `-sign-service` | `FQ_SIGN_SERVICE` | 空 | unidbg 签名服务地址，如 `http://127.0.0.1:9999`；留空则只用纯算 |
+| `-novel-service` | `FQ_NOVEL_SERVICE` | 空 | unidbg 正文服务地址，默认复用 `-sign-service` |
 
 ---
 
@@ -154,6 +199,7 @@ go run ./cmd/server -addr :8080
 **章节加载失败，提示被限流**
 翻得太快会触发风控。页面会显示还要等多久，倒计时结束自动重试。
 经常遇到的话，把 `FQ_PREFETCH_DELAY_MS` 调大（比如 `3000`），或者把 `FQ_PREFETCH_BATCH` 调到 `2`。
+如果纯算签名长期被限流，接上 unidbg 签名服务（见上面「两种签名方式」）再试。
 
 **正文里出现方块或者奇怪的符号**
 说明这本书用了新的混淆字体，当前的字体映射表没覆盖到。可以自己重新生成一份：

@@ -134,7 +134,7 @@ func (c *Client) pureGet(ctx context.Context, target, cookie string) ([]byte, er
 	}
 	// 签名输入取自实际发送的原始查询串。
 	q, _ := url.ParseQuery(u.RawQuery)
-	sig := c.signFor(q, cookie, nil)
+	sig := c.signForURL(target, q, cookie, nil)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
@@ -261,7 +261,7 @@ func (c *Client) registerKeyPureFor(ctx context.Context, dev *Device) (string, e
 		"User-Agent":      "com.dragon.read",
 		"Accept-Encoding": "gzip",
 	}
-	for k, v := range c.signFor(q, dev.Cookie(), []byte(payload)) {
+	for k, v := range c.signForURL(keyURL+"?"+q.Encode(), q, dev.Cookie(), []byte(payload)) {
 		hdr[k] = v
 	}
 
@@ -332,8 +332,17 @@ func registerKeyContentPure(deviceID string) (string, error) {
 	return base64.StdEncoding.EncodeToString(out), nil
 }
 
-// signFor 统一签名入口：支持请求体的签名器走 SignBody，其余走 Sign。
-func (c *Client) signFor(q url.Values, cookie string, body []byte) map[string]string {
+// signForURL 统一签名入口，依次尝试：
+//
+//	URISigner（远程服务需要完整 URL）→ BodySigner（请求体参与签名）→ Sign
+//
+// target 必须与实际发出的 URL 完全一致，否则签名与请求对不上。
+func (c *Client) signForURL(target string, q url.Values, cookie string, body []byte) map[string]string {
+	if us, ok := c.signer.(URISigner); ok {
+		if h := us.SignURI(target, q, cookie, body); len(h) > 0 {
+			return h
+		}
+	}
 	if len(body) > 0 {
 		if bs, ok := c.signer.(BodySigner); ok {
 			return bs.SignBody(q, body)

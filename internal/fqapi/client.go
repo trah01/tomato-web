@@ -165,7 +165,7 @@ func (c *Client) registerDevice(ctx context.Context, dev *Device) error {
 		"x-vc-bdturing-sdk-version": "3.7.2.cn",
 		"Cookie":                    dev.Cookie(),
 	}
-	for k, v := range c.signFor(q, dev.Cookie(), body) {
+	for k, v := range c.signForURL(registerURL+"?"+q.Encode(), q, dev.Cookie(), body) {
 		hdr[k] = v
 	}
 
@@ -287,7 +287,7 @@ func (c *Client) registerKeyFor(ctx context.Context, dev *Device) (string, error
 		"x-ss-req-ticket": strconv.FormatInt(time.Now().UnixMilli(), 10),
 		"x-ss-stub":       stub,
 	}
-	for k, v := range c.signFor(q, dev.Cookie(), []byte(payload)) {
+	for k, v := range c.signForURL(keyURL+"?"+q.Encode(), q, dev.Cookie(), []byte(payload)) {
 		hdr[k] = v
 	}
 
@@ -429,7 +429,7 @@ func (c *Client) batchFullOnce(ctx context.Context, itemIDs []string, bookID str
 		"X-Ss-Req-Ticket":           strconv.FormatInt(now, 10),
 		"Passport-Sdk-Version":      "50564",
 	}
-	for k, v := range c.signFor(q, dev.Cookie(), nil) {
+	for k, v := range c.signForURL(baseAPI+"/reading/reader/batch_full/v?"+q.Encode(), q, dev.Cookie(), nil) {
 		hdr[k] = v
 	}
 

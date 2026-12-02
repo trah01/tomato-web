@@ -69,7 +69,7 @@ func (c *Client) ActivatePremium(ctx context.Context, st *DeviceState) (int64, e
 		"Accept-Encoding": "gzip",
 		"Content-Type":    "application/json; charset=utf-8",
 	}
-	for k, v := range c.signFor(q, "", []byte(payload)) {
+	for k, v := range c.signForURL(privilegeAddURL+"?"+q.Encode(), q, "", []byte(payload)) {
 		hdr[k] = v
 	}
 
