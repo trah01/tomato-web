@@ -12,7 +12,9 @@ import (
 )
 
 const (
-	defaultBatch        = 3
+	defaultBatch        = 5
+	defaultDelay        = 800 * time.Millisecond
+	urgentMaxDelay      = 300 * time.Millisecond
 	defaultMaxEntries   = 200
 	failedRetryCooldown = 60 * time.Second
 
@@ -43,6 +45,7 @@ type Entry struct {
 type job struct {
 	bookID string
 	chs    []web.ChapterMeta
+	urgent bool
 }
 
 // Options 配置取章缓存。
@@ -70,13 +73,14 @@ type Cache struct {
 	cooldownUntil time.Time
 	rateBackoff   *resilience.Backoff
 
-	queue      chan job
+	urgent     chan job
+	bg         chan job
 	workers    int
 	delay      time.Duration
 	window     int
 	batch      int
 	maxEntries int
-	lastFetch  time.Time
+	nextTurn   time.Time
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -94,10 +98,10 @@ func New(local *fqapi.Client, decoder interface{ Decode(string) string }, opt Op
 
 func newWithFetcher(fetcher ChapterFetcher, opt Options) *Cache {
 	if opt.Workers <= 0 {
-		opt.Workers = 1
+		opt.Workers = 2
 	}
 	if opt.Delay <= 0 {
-		opt.Delay = 1500 * time.Millisecond
+		opt.Delay = defaultDelay
 	}
 	if opt.Batch <= 0 {
 		opt.Batch = defaultBatch
@@ -122,7 +126,8 @@ func newWithFetcher(fetcher ChapterFetcher, opt Options) *Cache {
 		inFlight:    make(map[string]bool),
 		waiters:     make(map[string]chan struct{}),
 		rateBackoff: resilience.NewBackoff(rateLimitInitialCooldown, rateLimitMaxCooldown, 2),
-		queue:       make(chan job, 256),
+		urgent:      make(chan job, 64),
+		bg:          make(chan job, 256),
 		workers:     opt.Workers,
 		delay:       opt.Delay,
 		window:      opt.Window,
@@ -221,18 +226,18 @@ func (c *Cache) Request(bookID string, ch web.ChapterMeta) (entry *Entry, ready 
 	c.mu.Unlock()
 
 	if needQueue {
-		c.enqueue(job{bookID: bookID, chs: []web.ChapterMeta{ch}})
+		c.enqueue(job{bookID: bookID, chs: []web.ChapterMeta{ch}, urgent: true})
 	}
 	return e, false
 }
 
-// WarmNext 把从 fromIdx 开始的 count 章合并成一次批量请求提前取回。
+// WarmNext 把从 fromIdx 开始的 count 章按批量上限拆组，后台合并预取。
 func (c *Cache) WarmNext(bookID string, chapters []web.ChapterMeta, fromIdx, count int) int {
 	if c.Paused() {
 		return 0
 	}
 	batch := c.Batch()
-	if count <= 0 || count > batch {
+	if count <= 0 {
 		count = batch
 	}
 	picked := make([]web.ChapterMeta, 0, count)
@@ -255,8 +260,13 @@ func (c *Cache) WarmNext(bookID string, chapters []web.ChapterMeta, fromIdx, cou
 	if len(picked) == 0 {
 		return 0
 	}
-	c.enqueue(job{bookID: bookID, chs: picked})
-	return len(picked)
+	total := len(picked)
+	for len(picked) > 0 {
+		n := min(batch, len(picked))
+		c.enqueue(job{bookID: bookID, chs: picked[:n]})
+		picked = picked[n:]
+	}
+	return total
 }
 
 // WarmItemIDs 按 itemId 列表批量预取。
@@ -396,6 +406,7 @@ func (c *Cache) Status() map[string]any {
 		"total":           len(c.cache),
 		"window":          c.window,
 		"batch":           c.batch,
+		"workers":         c.workers,
 		"delayMs":         c.delay.Milliseconds(),
 		"rateLimited":     remain > 0,
 		"cooldownSeconds": remain,

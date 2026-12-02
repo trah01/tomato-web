@@ -243,42 +243,23 @@
     ]));
 
     let selectedMode = cfg.mode || "pure";
-    const serviceInput = el("input", {
-      type: "url",
-      placeholder: "远程签名地址，如 http://127.0.0.1:9999",
-      "aria-label": "远程签名服务地址"
-    });
+    const serviceInput = el("input", {type: "url", placeholder: "远程签名地址，如 http://127.0.0.1:9999", "aria-label": "远程签名服务地址"});
     serviceInput.value = cfg.serviceUrl || (signStatus && signStatus.serviceURL) || "";
-
-    const novelInput = el("input", {
-      type: "url",
-      placeholder: "正文服务地址（可选，留空复用签名地址）",
-      "aria-label": "正文服务地址"
-    });
+    const novelInput = el("input", {type: "url", placeholder: "正文服务地址（可选，留空复用签名地址）", "aria-label": "正文服务地址"});
     novelInput.value = cfg.novelUrl || (signStatus && signStatus.novelURL) || "";
 
     const fields = el("div", {class: "set-field"}, [serviceInput, novelInput]);
-    const syncRemoteFields = () => {
-      fields.hidden = selectedMode === "pure";
-    };
+    const syncRemoteFields = () => { fields.hidden = selectedMode === "pure"; };
 
-    const modes = [
+    [
       ["pure", "本地纯算", "内置签名与多通道保底，不依赖外部服务。"],
       ["auto", "优先 unidbg 远程签名（推荐）", "优先走远程签名与正文服务，不可达或异常时自动熔断回退纯算。"],
       ["unidbg", "仅使用 unidbg 远程签名", "严格走远程服务，不回退纯算，便于排查远程通道。"]
-    ];
-    modes.forEach(([value, title, desc]) => {
+    ].forEach(([value, title, desc]) => {
       const radio = el("input", {type: "radio", name: "sign-mode", value});
       radio.checked = selectedMode === value;
-      radio.onchange = () => {
-        if (!radio.checked) return;
-        selectedMode = value;
-        syncRemoteFields();
-      };
-      sec.append(el("label", {class: "set-radio"}, [
-        radio,
-        el("div", {}, [el("strong", {text: title}), el("em", {text: desc})])
-      ]));
+      radio.onchange = () => { if (radio.checked) { selectedMode = value; syncRemoteFields(); } };
+      sec.append(el("label", {class: "set-radio"}, [radio, el("div", {}, [el("strong", {text: title}), el("em", {text: desc})])]));
     });
     syncRemoteFields();
 
@@ -340,32 +321,46 @@
       sec.append(el("p", {class: "set-desc", text: (poolStatus && poolStatus.detail) || "当前未启用设备池。"}));
       return sec;
     }
+    const minSize = p.minSize || 1, maxSize = p.maxSize || 20;
     const rawId = p.activeDeviceId || "";
     const id = rawId.length > 8 ? rawId.slice(0, 4) + "…" + rawId.slice(-4) : (rawId || "未就绪");
+    const regCount = (p.slots && p.slots.length) || 0;
     sec.append(el("p", {
       class: "set-desc",
-      text: `当前活跃设备 ${id}。若旧设备频繁触发风控，可重置设备池并按新协议重新注册。`
+      text: `当前活跃设备 ${id}（已注册 ${regCount}/${p.size} 台）。可调整设备数量（${minSize}-${maxSize} 台，新增槽位将在后台错峰注册），或重置旧设备池。`
     }));
 
+    const sizeInput = el("input", {type: "number", min: String(minSize), max: String(maxSize), step: "1", "aria-label": "设备池数量"});
+    sizeInput.value = String(p.size || 5);
+    const saveSizeBtn = el("button", {type: "button", text: "保存数量"});
     const rotateBtn = el("button", {type: "button", text: "轮换设备"});
     rotateBtn.disabled = p.healthy < 2;
     const resetBtn = el("button", {type: "button", text: "刷新重置设备池"});
 
-    const run = async (url, busyText, okText, btn) => {
-      rotateBtn.disabled = resetBtn.disabled = true;
+    const run = async (url, payload, busyText, okMsg, btn) => {
+      sizeInput.disabled = saveSizeBtn.disabled = rotateBtn.disabled = resetBtn.disabled = true;
       btn.textContent = busyText;
       try {
-        const res = await postJSON(url);
+        const res = await postJSON(url, payload);
         poolStatus = {enabled: true, pool: res.pool};
-        render({pool: {text: okText}});
+        if (res.settings) settings = res.settings;
+        render({pool: {text: typeof okMsg === "function" ? okMsg(res) : okMsg}});
       } catch (error) {
         render({pool: {text: error.message, error: true}});
       }
     };
-    rotateBtn.onclick = () => run("/api/device/pool/rotate", "轮换中…", "已切换到下一台健康设备，并清除限流退避", rotateBtn);
-    resetBtn.onclick = () => run("/api/device/pool/reset", "重置中…", "设备池已重置，新设备已按新协议就绪（其余槽位后台补齐）", resetBtn);
+    saveSizeBtn.onclick = () => {
+      const n = parseInt(sizeInput.value, 10);
+      if (!Number.isInteger(n) || n < minSize || n > maxSize) {
+        return render({pool: {text: `请输入 ${minSize} 到 ${maxSize} 之间的整数`, error: true}});
+      }
+      run("/api/device/pool/size", {size: n}, "保存中…",
+        res => res.expanded ? `设备数量已调整为 ${n} 台，新增槽位正在后台错峰注册` : `设备数量已调整为 ${n} 台`, saveSizeBtn);
+    };
+    rotateBtn.onclick = () => run("/api/device/pool/rotate", {}, "轮换中…", "已切换到下一台健康设备，并清除限流退避", rotateBtn);
+    resetBtn.onclick = () => run("/api/device/pool/reset", {}, "重置中…", "设备池已重置，新设备已按新协议就绪（其余槽位后台补齐）", resetBtn);
 
-    sec.append(el("div", {class: "set-row"}, [rotateBtn, resetBtn]));
+    sec.append(el("div", {class: "set-field"}, [sizeInput, saveSizeBtn]), el("div", {class: "set-row"}, [rotateBtn, resetBtn]));
     appendNote(sec, "pool", notes);
     return sec;
   }

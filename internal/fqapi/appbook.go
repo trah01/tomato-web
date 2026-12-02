@@ -384,18 +384,18 @@ func (b appSearchBook) toSearchResult() web.SearchResult {
 	if wc == 0 {
 		wc = int(b.WordCount)
 	}
-	cat := firstNonEmpty(string(b.Category), string(b.PureCategoryTags))
+	cat := codec.CleanHTMLText(firstNonEmpty(string(b.Category), string(b.PureCategoryTags)))
 	return web.SearchResult{
 		BookID:    strings.TrimSpace(string(b.BookID)),
-		Title:     firstNonEmpty(string(b.BookName), string(b.Title)),
-		Author:    string(b.Author),
+		Title:     codec.CleanHTMLText(firstNonEmpty(string(b.BookName), string(b.Title))),
+		Author:    codec.CleanHTMLText(string(b.Author)),
 		Thumb:     firstNonEmpty(string(b.ThumbURL), string(b.ExpandThumbURL)),
-		Abstract:  strings.TrimSpace(string(b.Abstract)),
+		Abstract:  codec.CleanHTMLText(string(b.Abstract)),
 		Category:  cat,
 		WordCount: wc,
 		ReadCount: int(b.ReadCount),
 		Status:    int(b.CreationStatus),
-		LastTitle: string(b.LastChapterTitle),
+		LastTitle: codec.CleanHTMLText(string(b.LastChapterTitle)),
 	}
 }
 

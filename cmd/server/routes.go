@@ -55,6 +55,7 @@ func (s *server) routes(mux *http.ServeMux) {
 	}
 
 	mux.HandleFunc("/home", s.handleHomePage)
+	mux.HandleFunc("/search", s.handleSearchPage)
 	mux.HandleFunc("/reader", s.handleReaderPage)
 	mux.HandleFunc("/login", s.handleLoginPage)
 	mux.HandleFunc("/usage", s.handleUsagePage)
@@ -102,6 +103,7 @@ func (s *server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/chapter/", s.handleChapter)
 	mux.HandleFunc("/api/device", s.handleDevice)
 	mux.HandleFunc("/api/device/pool", s.handleDevicePool)
+	mux.HandleFunc("/api/device/pool/size", s.handleDevicePoolSize)
 	mux.HandleFunc("/api/device/pool/rotate", s.handleDevicePoolRotate)
 	mux.HandleFunc("/api/device/pool/refill", s.handleDevicePoolRefill)
 	mux.HandleFunc("/api/device/pool/reset", s.handleDevicePoolReset)

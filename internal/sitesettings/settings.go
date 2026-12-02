@@ -70,10 +70,11 @@ type FanqieView struct {
 
 // View 设置页需要的全部状态。
 type View struct {
-	Access AccessView `json:"access"`
-	TwoFA  TwoFAView  `json:"twofa"`
-	Fanqie FanqieView `json:"fanqie"`
-	Sign   Sign       `json:"sign"`
+	Access   AccessView `json:"access"`
+	TwoFA    TwoFAView  `json:"twofa"`
+	Fanqie   FanqieView `json:"fanqie"`
+	Sign     Sign       `json:"sign"`
+	PoolSize int        `json:"poolSize,omitempty"`
 }
 
 type diskFile struct {
@@ -81,6 +82,7 @@ type diskFile struct {
 	TwoFA      TwoFA  `json:"twofa"`
 	Fanqie     Fanqie `json:"fanqie"`
 	Sign       Sign   `json:"sign"`
+	PoolSize   int    `json:"poolSize,omitempty"`
 	SessionKey string `json:"sessionKey"`
 }
 
@@ -154,10 +156,11 @@ func (s *Settings) View() View {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return View{
-		Access: AccessView{Enabled: s.file.Access.Enabled, Username: s.file.Access.Username},
-		TwoFA:  TwoFAView{Enabled: s.file.TwoFA.Enabled},
-		Fanqie: FanqieView{Mode: s.file.Fanqie.Mode},
-		Sign:   normalizeSign(s.file.Sign),
+		Access:   AccessView{Enabled: s.file.Access.Enabled, Username: s.file.Access.Username},
+		TwoFA:    TwoFAView{Enabled: s.file.TwoFA.Enabled},
+		Fanqie:   FanqieView{Mode: s.file.Fanqie.Mode},
+		Sign:     normalizeSign(s.file.Sign),
+		PoolSize: s.file.PoolSize,
 	}
 }
 

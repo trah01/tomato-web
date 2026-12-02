@@ -6,7 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strings"
+
+	"github.com/local/fanqieweb/internal/fqapi/codec"
 )
 
 // SearchResult 搜索结果。
@@ -75,15 +76,15 @@ func (p searchPayload) toResults() []SearchResult {
 		}
 		out = append(out, SearchResult{
 			BookID:    b.BookID,
-			Title:     b.BookName,
-			Author:    b.Author,
+			Title:     codec.CleanHTMLText(b.BookName),
+			Author:    codec.CleanHTMLText(b.Author),
 			Thumb:     thumb,
-			Abstract:  strings.TrimSpace(b.BookAbstract),
-			Category:  b.Category,
+			Abstract:  codec.CleanHTMLText(b.BookAbstract),
+			Category:  codec.CleanHTMLText(b.Category),
 			WordCount: b.WordCount,
 			ReadCount: b.ReadCount,
 			Status:    b.CreationStatus,
-			LastTitle: b.LastChapterTitle,
+			LastTitle: codec.CleanHTMLText(b.LastChapterTitle),
 		})
 	}
 	return out

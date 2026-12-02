@@ -30,10 +30,10 @@ func main() {
 		timeout      = flag.Int("timeout", 20, "上游超时（秒）")
 		accountFile  = flag.String("account-file", envOr("FQ_ACCOUNT_FILE", "data/account.json"), "番茄账号会话存储路径（含登录凭据）")
 		settingsFile = flag.String("settings-file", envOr("FQ_SETTINGS_FILE", "data/settings.json"), "站点设置存储路径（含密码摘要与密钥）")
-		pfWindow     = flag.Int("prefetch-window", envOrInt("FQ_PREFETCH_WINDOW", 0), "后台预取前后章数（0 表示只取当前章）")
-		pfWorkers    = flag.Int("prefetch-workers", envOrInt("FQ_PREFETCH_WORKERS", 1), "预取并发数")
-		pfDelayMs    = flag.Int("prefetch-delay-ms", envOrInt("FQ_PREFETCH_DELAY_MS", 1500), "两次取章之间的最小间隔毫秒")
-		pfBatch      = flag.Int("prefetch-batch", envOrInt("FQ_PREFETCH_BATCH", 3), "单次批量请求最多取几章")
+		pfWindow     = flag.Int("prefetch-window", envOrInt("FQ_PREFETCH_WINDOW", 3), "后台预取前后章数（0 表示关闭窗口预取）")
+		pfWorkers    = flag.Int("prefetch-workers", envOrInt("FQ_PREFETCH_WORKERS", 2), "预取并发数")
+		pfDelayMs    = flag.Int("prefetch-delay-ms", envOrInt("FQ_PREFETCH_DELAY_MS", 800), "两次取章之间的最小间隔毫秒")
+		pfBatch      = flag.Int("prefetch-batch", envOrInt("FQ_PREFETCH_BATCH", 5), "单次批量请求最多取几章")
 		deviceFile   = flag.String("device-file", envOr("FQ_DEVICE_FILE", "data/device.json"), "旧版单设备身份路径（仅用于迁移到设备池）")
 		devicePool   = flag.String("device-pool", envOr("FQ_DEVICE_POOL", "data/device_pool.json"), "设备池保存路径（为空则退化为单设备模式）")
 		poolSize     = flag.Int("pool-size", envOrInt("FQ_POOL_SIZE", pool.DefaultSize), "设备池槽位数")
@@ -62,8 +62,12 @@ func main() {
 
 	var devPool *pool.DevicePool
 	if *devicePool != "" {
+		effectivePoolSize := *poolSize
+		if savedSize := settings.PoolSize(); savedSize > 0 {
+			effectivePoolSize = savedSize
+		}
 		strategy := pool.ParseStrategy(*poolStrategy)
-		devPool = api.NewDevicePool(*devicePool, *poolSize, strategy, logger.Printf)
+		devPool = api.NewDevicePool(*devicePool, effectivePoolSize, strategy, logger.Printf)
 		if err := devPool.Load(); err != nil {
 			logger.Printf("设备池读取失败（将重新注册）: %v", err)
 		}

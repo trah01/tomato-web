@@ -29,6 +29,17 @@ func (s *server) handleHomePage(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(homePage())
 }
 
+func (s *server) handleSearchPage(w http.ResponseWriter, r *http.Request) {
+	data, err := fs.ReadFile(staticFS, "static/search.html")
+	if err != nil {
+		http.Error(w, "搜索页面缺失", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	_, _ = w.Write(data)
+}
+
 func (s *server) handleReaderPage(w http.ResponseWriter, r *http.Request) {
 	data, err := fs.ReadFile(staticFS, "static/index.html")
 	if err != nil {

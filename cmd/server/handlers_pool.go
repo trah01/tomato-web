@@ -292,6 +292,48 @@ func (s *server) handleDevicePoolRefill(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pool": s.pool.Status()})
 }
 
+func (s *server) handleDevicePoolSize(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "仅支持 POST"})
+		return
+	}
+	if s.pool == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "未启用设备池"})
+		return
+	}
+	var req struct {
+		Size int `json:"size"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式无效"})
+		return
+	}
+	oldSize := s.pool.Size()
+	if err := s.pool.Resize(req.Size); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if s.settings != nil {
+		if err := s.settings.SetPoolSize(req.Size); err != nil {
+			writeErr(w, http.StatusInternalServerError, "设备数量保存失败", err)
+			return
+		}
+	}
+	needsFill := req.Size > oldSize || len(s.pool.State().Slots) < req.Size
+	if needsFill {
+		s.pool.StartBackground(s.rootCtx)
+	}
+	resp := map[string]any{
+		"ok":       true,
+		"expanded": needsFill,
+		"pool":     s.pool.Status(),
+	}
+	if s.settings != nil {
+		resp["settings"] = s.settings.View()
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
 func (s *server) handleDevicePoolReset(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "仅支持 POST"})

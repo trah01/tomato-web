@@ -10,8 +10,12 @@ import (
 )
 
 const (
+	// MinSize 是设备池最小槽位数。
+	MinSize = 1
 	// DefaultSize 是设备池默认槽位数。
-	DefaultSize = 3
+	DefaultSize = 5
+	// MaxSize 是设备池允许的最大槽位数。
+	MaxSize = 20
 
 	failureThreshold  = 2
 	refillCooldown    = 24 * time.Hour
@@ -20,7 +24,7 @@ const (
 	maintenancePeriod = 5 * time.Minute
 )
 
-var staggerSchedule = []time.Duration{0, 10 * time.Second, 30 * time.Second}
+var staggerIntervals = []time.Duration{10 * time.Second, 20 * time.Second, 30 * time.Second}
 
 // ErrExhausted 表示设备池里已经没有可用设备。
 var ErrExhausted = errors.New("fqapi: 设备池已耗尽")
@@ -75,8 +79,8 @@ func New(opt Options) *DevicePool {
 	if size <= 0 {
 		size = DefaultSize
 	}
-	if size > 10 {
-		size = 10
+	if size > MaxSize {
+		size = MaxSize
 	}
 	nowFn := opt.Now
 	if nowFn == nil {
@@ -119,7 +123,11 @@ func (p *DevicePool) Strategy() Strategy {
 }
 
 // Size 返回槽位容量。
-func (p *DevicePool) Size() int { return p.size }
+func (p *DevicePool) Size() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.size
+}
 
 // ActivatingNow 报告是否正在执行设备激活（防止重入死锁）。
 func (p *DevicePool) ActivatingNow() bool { return p.activating.Load() }
@@ -191,31 +199,45 @@ func (p *DevicePool) Close() {
 }
 
 func (p *DevicePool) fillWithContext(ctx context.Context) {
-	for i := 1; i < p.size; i++ {
-		delay := time.Duration(i) * 30 * time.Second
-		if i < len(staggerSchedule) {
-			delay = staggerSchedule[i]
-		}
-		idx := i
-		go func() {
+	go func() {
+		const maxConsecutiveFails = 3
+		fails := 0
+		for step := 0; ; step++ {
+			p.mu.Lock()
+			cur := len(p.state.Slots)
+			target := p.size
+			p.mu.Unlock()
+			if cur >= target {
+				return
+			}
+			delay := staggerIntervals[len(staggerIntervals)-1]
+			if step < len(staggerIntervals) {
+				delay = staggerIntervals[step]
+			}
 			timer := time.NewTimer(delay)
-			defer timer.Stop()
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return
 			case <-timer.C:
 			}
 			reqCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-			defer cancel()
-			if err := p.fillSlot(reqCtx, idx); err != nil {
+			err := p.fillSlot(reqCtx, cur)
+			cancel()
+			if err != nil {
+				fails++
 				if ctx.Err() == nil {
-					p.log("设备池: 槽 %d 注册失败: %v", idx, err)
+					p.log("设备池: 槽 %d 注册失败（%d/%d）: %v", cur, fails, maxConsecutiveFails, err)
 				}
-				return
+				if fails >= maxConsecutiveFails {
+					return
+				}
+				continue
 			}
-			p.log("设备池: 槽 %d 已就绪（%s）", idx, p.Summary())
-		}()
-	}
+			fails = 0
+			p.log("设备池: 槽 %d 已就绪（%s）", cur, p.Summary())
+		}
+	}()
 }
 
 func (p *DevicePool) maintenanceLoop(ctx context.Context) {
@@ -298,6 +320,10 @@ func (p *DevicePool) fillSlot(ctx context.Context, index int) error {
 	}
 
 	p.mu.Lock()
+	if len(p.state.Slots) >= p.size {
+		p.mu.Unlock()
+		return nil
+	}
 	slot.Index = len(p.state.Slots)
 	p.state.Slots = append(p.state.Slots, slot)
 	if p.state.ActiveIndex >= len(p.state.Slots) {

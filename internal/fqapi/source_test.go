@@ -21,6 +21,7 @@ import (
 
 	"github.com/local/fanqieweb/internal/fqapi/codec"
 	"github.com/local/fanqieweb/internal/fqapi/pool"
+	"github.com/local/fanqieweb/internal/fqapi/web"
 	"github.com/local/fanqieweb/internal/resilience"
 )
 
@@ -345,9 +346,24 @@ func TestAppAndSDKSearchParsing(t *testing.T) {
 		t.Fatalf("App 搜索解析异常: res=%+v err=%v", appRes, err)
 	}
 
-	sdkRaw := []byte("{\"code\":0,\"data\":{\"ret_data\":[{\"book_id\":\"740456\",\"title\":\"九二重工\x07崛起\",\"author\":\"作者B\",\"abstract\":\"摘要\"}]}}")
+	sdkRaw := []byte("{\"code\":0,\"data\":{\"ret_data\":[{\"book_id\":\"740456\",\"title\":\"<em>九二</em>重工\x07<em>崛起</em> &amp; 1980\",\"author\":\"<em>作者B</em>\",\"abstract\":\"<em>摘要</em>内容\",\"category\":\"<em>都市</em>种田\"}]}}")
 	sdkRes, err := parseFanqieSDKSearch(codec.StripControlChars(sdkRaw))
-	if err != nil || len(sdkRes) != 1 || sdkRes[0].BookID != "740456" || sdkRes[0].Title != "九二重工崛起" {
+	if err != nil || len(sdkRes) != 1 || sdkRes[0].BookID != "740456" ||
+		sdkRes[0].Title != "九二重工崛起 & 1980" ||
+		sdkRes[0].Author != "作者B" ||
+		sdkRes[0].Abstract != "摘要内容" ||
+		sdkRes[0].Category != "都市种田" {
 		t.Fatalf("SDK 搜索解析异常: res=%+v err=%v", sdkRes, err)
+	}
+
+	webRaw := []byte(`{"code":0,"data":{"search_book_data_list":[{"book_id":"740789","book_name":"<em>重工崛起</em>1990","author":"<em>作者C</em>","book_abstract":"<b>简介</b> &quot;测试&quot;","category":"<em>科幻</em>末世","last_chapter_title":"<em>第1章</em>"}]}}`)
+	webRes, err := web.ParseSearch(webRaw)
+	if err != nil || len(webRes) != 1 ||
+		webRes[0].Title != "重工崛起1990" ||
+		webRes[0].Author != "作者C" ||
+		webRes[0].Abstract != `简介 "测试"` ||
+		webRes[0].Category != "科幻末世" ||
+		webRes[0].LastTitle != "第1章" {
+		t.Fatalf("网页搜索解析异常: res=%+v err=%v", webRes, err)
 	}
 }

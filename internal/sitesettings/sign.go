@@ -13,6 +13,10 @@ const (
 	SignModeAuto = "auto"
 	// SignModeUnidbg 仅使用 unidbg 远程签名与正文服务，不回退纯算。
 	SignModeUnidbg = "unidbg"
+
+	// MinPoolSize / MaxPoolSize 限制站点设置可保存的设备池容量范围。
+	MinPoolSize = 1
+	MaxPoolSize = 20
 )
 
 // Sign 保存签名与正文取数渠道配置。
@@ -83,5 +87,26 @@ func (s *Settings) SetSign(cfg Sign) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.file.Sign = norm
+	return s.saveLocked()
+}
+
+// PoolSize 返回站点设置里持久化的设备池槽位数；0 表示使用启动参数默认值。
+func (s *Settings) PoolSize() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.file.PoolSize < MinPoolSize || s.file.PoolSize > MaxPoolSize {
+		return 0
+	}
+	return s.file.PoolSize
+}
+
+// SetPoolSize 校验并持久化设备池目标槽位数。
+func (s *Settings) SetPoolSize(size int) error {
+	if size < MinPoolSize || size > MaxPoolSize {
+		return errors.New("设备池数量必须在 1 到 20 之间")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.file.PoolSize = size
 	return s.saveLocked()
 }

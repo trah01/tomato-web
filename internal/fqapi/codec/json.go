@@ -2,9 +2,27 @@ package codec
 
 import (
 	"encoding/json"
+	"html"
+	"regexp"
 	"strconv"
 	"strings"
 )
+
+var htmlTagRe = regexp.MustCompile(`</?[a-zA-Z][^>]*>`)
+
+// CleanHTMLText 清理上游搜索结果中的高亮标签（如 <em>...</em>）并还原 HTML 实体。
+func CleanHTMLText(s string) string {
+	if s == "" {
+		return ""
+	}
+	if strings.ContainsRune(s, '<') {
+		s = htmlTagRe.ReplaceAllString(s, "")
+	}
+	if strings.ContainsRune(s, '&') {
+		s = html.UnescapeString(s)
+	}
+	return strings.TrimSpace(s)
+}
 
 // FlexString 兼容 JSON 中的字符串或数字字段。
 type FlexString string

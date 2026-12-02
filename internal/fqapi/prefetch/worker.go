@@ -10,8 +10,12 @@ import (
 )
 
 func (c *Cache) enqueue(j job) {
+	q := c.bg
+	if j.urgent {
+		q = c.urgent
+	}
 	select {
-	case c.queue <- j:
+	case q <- j:
 	default:
 		// 队列满时释放所有章节的 inFlight 与等待者，避免调用方永久挂起。
 		c.release(j.chs)
@@ -21,10 +25,21 @@ func (c *Cache) enqueue(j job) {
 func (c *Cache) worker() {
 	defer c.wg.Done()
 	for {
+		// 优先消费前台 urgent 章节，确保点章/跳章不被后台预取阻塞。
 		select {
 		case <-c.ctx.Done():
 			return
-		case j := <-c.queue:
+		case j := <-c.urgent:
+			c.process(j)
+			continue
+		default:
+		}
+		select {
+		case <-c.ctx.Done():
+			return
+		case j := <-c.urgent:
+			c.process(j)
+		case j := <-c.bg:
 			c.process(j)
 		}
 	}
@@ -64,7 +79,7 @@ func (c *Cache) process(j job) {
 		for _, ch := range todo {
 			ids = append(ids, ch.ItemID)
 		}
-		if !c.waitTurn() {
+		if !c.waitTurn(j.urgent) {
 			c.release(todo)
 			return
 		}
@@ -99,12 +114,12 @@ func (c *Cache) process(j job) {
 			c.markFailed(ch.ItemID, "番茄风控冷却中，稍后重试")
 			continue
 		}
-		c.fetchSingle(j.bookID, ch)
+		c.fetchSingle(j.bookID, ch, j.urgent)
 	}
 }
 
-func (c *Cache) fetchSingle(bookID string, ch web.ChapterMeta) {
-	if !c.waitTurn() {
+func (c *Cache) fetchSingle(bookID string, ch web.ChapterMeta, urgent bool) {
+	if !c.waitTurn(urgent) {
 		c.release([]web.ChapterMeta{ch})
 		return
 	}
@@ -189,21 +204,36 @@ func (c *Cache) clearInFlightLocked(itemID string) {
 	}
 }
 
-func (c *Cache) waitTurn() bool {
-	c.mu.RLock()
-	last := c.lastFetch
-	c.mu.RUnlock()
+func (c *Cache) waitTurn(urgent bool) bool {
+	step := c.delay
+	if urgent && step > urgentMaxDelay {
+		step = urgentMaxDelay
+	}
+	if step <= 0 {
+		return c.ctx.Err() == nil
+	}
 
-	if !last.IsZero() {
-		if wait := c.delay - c.now().Sub(last); wait > 0 {
-			if err := resilience.SleepContext(c.ctx, wait); err != nil {
-				return false
-			}
+	c.mu.Lock()
+	now := c.now()
+	var wait time.Duration
+	if c.nextTurn.After(now) {
+		wait = c.nextTurn.Sub(now)
+		if urgent && wait > urgentMaxDelay {
+			// 前台紧急章最多等 urgentMaxDelay，避免被后台预取节流拖慢首屏。
+			wait = urgentMaxDelay
 		}
 	}
-	c.mu.Lock()
-	c.lastFetch = c.now()
+	slotEnd := now.Add(wait).Add(step)
+	if slotEnd.After(c.nextTurn) {
+		c.nextTurn = slotEnd
+	}
 	c.mu.Unlock()
+
+	if wait > 0 {
+		if err := resilience.SleepContext(c.ctx, wait); err != nil {
+			return false
+		}
+	}
 	return true
 }
 

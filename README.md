@@ -120,10 +120,10 @@ go run ./cmd/server -addr :8080
 
 取正文本质上是拿一台匿名设备身份去换内容。单台设备被风控之后，所有 `/reading/*` 接口都会返回 HTTP 200 + 空响应体，没有错误码可判断，只能整台换掉。设备池就是为此准备的：
 
-- 默认 3 个槽位。首槽启动时注册，其余槽延迟 10 秒 / 30 秒错峰注册，避免「短时间批量注册」本身触发风控
+- 默认 5 个槽位（支持 1–20 个，可在首页「设置 → 设备池」在线调整，或通过 `FQ_POOL_SIZE` 配置）。首槽启动时注册，其余槽位后台错峰注册（10 秒 / 20 秒 / 之后每槽 30 秒），避免「短时间批量注册」本身触发风控
 - 每个槽独立记连续失败，连续 2 次失败判为 dead，自动切到下一台健康设备并重新申请内容密钥
 - 刚换过设备又失败时不再继续换：这时问题多半在出口网络或上游整体故障，继续换只是白注册
-- dead 槽 24 小时内不补员；三个槽全 dead 时延迟 5 分钟整体重置，且 24 小时内最多自动重置一次
+- dead 槽 24 小时内不补员；全部槽位 dead 时延迟 5 分钟整体重置，且 24 小时内最多自动重置一次
 
 设备池放在 `data/device_pool.json`（Docker 下是数据卷里的 `/app/session/device_pool.json`），只保存设备 ID 与健康状态，不保存内容密钥。旧版的 `data/device.json` 会在启动时自动迁移成第一个槽位，不需要重新注册。
 
@@ -132,6 +132,7 @@ go run ./cmd/server -addr :8080
 | 接口 | 作用 |
 | --- | --- |
 | `GET /api/device/pool` | 查看每个槽的设备、健康状态、失败次数 |
+| `POST /api/device/pool/size` | 调整设备池容量，如 `{"size":8}`（1–20），扩容后后台错峰注册 |
 | `POST /api/device/pool/rotate` | 手动换设备；带 `{"index":N}` 可指定槽位 |
 | `POST /api/device/pool/refill` | 给 dead 槽补一台新设备，`{"index":N}` |
 | `POST /api/device/pool/reset` | 清空并重建整个池子 |
@@ -188,12 +189,12 @@ curl -s http://127.0.0.1:8080/api/sign/status
 | `-font-map` | `FQ_FONT_MAP` | `data/font_map.json` | 字体映射表位置 |
 | `-account-file` | `FQ_ACCOUNT_FILE` | `data/account.json` | 番茄登录凭据保存位置 |
 | `-settings-file` | `FQ_SETTINGS_FILE` | `data/settings.json` | 站点设置保存位置 |
-| `-prefetch-window` | `FQ_PREFETCH_WINDOW` | `0` | 后台预取前后几章，`0` 表示只取当前章 |
-| `-prefetch-batch` | `FQ_PREFETCH_BATCH` | `3` | 单次批量请求最多取几章，翻页预取按这个合并 |
-| `-prefetch-workers` | `FQ_PREFETCH_WORKERS` | `1` | 取章并发数 |
-| `-prefetch-delay-ms` | `FQ_PREFETCH_DELAY_MS` | `1500` | 两次取章之间的最小间隔（毫秒），被限流时调大 |
+| `-prefetch-window` | `FQ_PREFETCH_WINDOW` | `3` | 后台预取前后几章，`0` 表示关闭窗口预取 |
+| `-prefetch-batch` | `FQ_PREFETCH_BATCH` | `5` | 单次批量请求最多取几章，翻页/滚动预取按这个合并 |
+| `-prefetch-workers` | `FQ_PREFETCH_WORKERS` | `2` | 取章并发数（前台当前章优先于后台预取） |
+| `-prefetch-delay-ms` | `FQ_PREFETCH_DELAY_MS` | `800` | 两次取章之间的最小间隔（毫秒），被限流时调大 |
 | `-device-pool` | `FQ_DEVICE_POOL` | `data/device_pool.json` | 设备池保存位置；留空则退化为旧的单设备模式 |
-| `-pool-size` | `FQ_POOL_SIZE` | `3` | 设备池槽位数（最多 10） |
+| `-pool-size` | `FQ_POOL_SIZE` | `5` | 设备池槽位数（1–20，也可在设置页在线修改） |
 | `-device-file` | `FQ_DEVICE_FILE` | `data/device.json` | 旧版单设备身份文件，仅在设备池为空时用于迁移 |
 | `-sign-service` | `FQ_SIGN_SERVICE` | 空 | unidbg 签名服务地址，如 `http://127.0.0.1:9999`；留空则只用纯算 |
 | `-novel-service` | `FQ_NOVEL_SERVICE` | 空 | unidbg 正文服务地址，默认复用 `-sign-service` |

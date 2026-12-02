@@ -113,6 +113,65 @@ func (p *DevicePool) Refill(ctx context.Context, index int) error {
 	return nil
 }
 
+// Resize 运行时调整设备池目标槽位数（1..MaxSize）。
+//
+// 扩容后由调用方触发 StartBackground 异步错峰补齐新槽；
+// 缩容时优先保留当前活跃槽与健康槽，再截断多余槽位并持久化。
+func (p *DevicePool) Resize(size int) error {
+	if size < MinSize || size > MaxSize {
+		return fmt.Errorf("设备池数量必须在 %d 到 %d 之间", MinSize, MaxSize)
+	}
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
+
+	p.mu.Lock()
+	oldSize := p.size
+	p.size = size
+	trimmed := false
+	if len(p.state.Slots) > size {
+		active := p.activeSlotLocked()
+		kept := make([]*PoolSlot, 0, size)
+		if active != nil && active.Device != nil {
+			kept = append(kept, active)
+		}
+		for _, s := range p.state.Slots {
+			if len(kept) >= size {
+				break
+			}
+			if s == nil || s == active || s.Device == nil || s.Health != SlotHealthy {
+				continue
+			}
+			kept = append(kept, s)
+		}
+		for _, s := range p.state.Slots {
+			if len(kept) >= size {
+				break
+			}
+			if s == nil || s == active || s.Device == nil || s.Health == SlotHealthy {
+				continue
+			}
+			kept = append(kept, s)
+		}
+		p.state.Slots = kept
+		p.state.ActiveIndex = 0
+		p.rrCursor = 0
+		p.normalizeLocked()
+		trimmed = true
+	}
+	var err error
+	if trimmed {
+		err = p.saveLocked()
+	}
+	p.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if oldSize != size {
+		p.log("设备池: 容量已从 %d 调整为 %d", oldSize, size)
+	}
+	return nil
+}
+
 // Reset 清空并重建整个池子。
 func (p *DevicePool) Reset(ctx context.Context) error {
 	p.opMu.Lock()

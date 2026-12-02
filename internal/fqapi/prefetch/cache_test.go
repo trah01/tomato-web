@@ -144,3 +144,81 @@ func TestEvictRemovesFailedEntriesToo(t *testing.T) {
 		t.Fatalf("失败条目未按上限淘汰，存在内存泄漏: total=%d", total)
 	}
 }
+
+func TestUrgentRequestPreemptsBackgroundPrefetch(t *testing.T) {
+	gate := make(chan struct{})
+	firstStarted := make(chan struct{})
+	var mu sync.Mutex
+	var order []string
+
+	f := &stubFetcher{
+		fetchFn: func(ctx context.Context, bookID, itemID string) (string, string, error) {
+			mu.Lock()
+			order = append(order, itemID)
+			mu.Unlock()
+			if itemID == "bg1" {
+				close(firstStarted)
+				<-gate
+			}
+			return "content-" + itemID, fqapi.SourcePureSign, nil
+		},
+	}
+	c := newWithFetcher(f, Options{Workers: 1, Delay: time.Millisecond, Batch: 1})
+	defer c.Close()
+
+	// 先压入 3 个后台单章任务：bg1 正在执行，bg2/bg3 排在 bg 队列里
+	c.WarmItemIDs("b1", []string{"bg1", "bg2", "bg3"})
+	<-firstStarted
+
+	// 此时前台点开 urgent 章，放行 bg1 后，worker 应先执行 urgent 再执行 bg2/bg3
+	c.Request("b1", web.ChapterMeta{ItemID: "urgent-now"})
+	close(gate)
+
+	e, err := c.WaitFor(context.Background(), "urgent-now", 2*time.Second)
+	if err != nil || e.Content != "content-urgent-now" {
+		t.Fatalf("urgent WaitFor 失败: e=%+v err=%v", e, err)
+	}
+	_, _ = c.WaitFor(context.Background(), "bg3", 2*time.Second)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(order) < 2 || order[0] != "bg1" || order[1] != "urgent-now" {
+		t.Fatalf("前台紧急章应优先于排队的后台预取执行, 实际顺序=%v", order)
+	}
+}
+
+func TestWarmItemIDsSplitsIntoBatches(t *testing.T) {
+	var mu sync.Mutex
+	var batches [][]string
+	f := &stubFetcher{
+		batchFn: func(ctx context.Context, bookID string, itemIDs []string) (map[string]string, string, error) {
+			cp := append([]string(nil), itemIDs...)
+			mu.Lock()
+			batches = append(batches, cp)
+			mu.Unlock()
+			out := make(map[string]string, len(itemIDs))
+			for _, id := range itemIDs {
+				out[id] = "text-" + id
+			}
+			return out, fqapi.SourceAppChannel, nil
+		},
+	}
+	c := newWithFetcher(f, Options{Workers: 1, Delay: time.Millisecond, Batch: 3})
+	defer c.Close()
+
+	queued := c.WarmItemIDs("b1", []string{"c1", "c2", "c3", "c4", "c5", "c6"})
+	if queued != 6 {
+		t.Fatalf("WarmItemIDs queued=%d, want 6", queued)
+	}
+	for _, id := range []string{"c1", "c2", "c3", "c4", "c5", "c6"} {
+		e, err := c.WaitFor(context.Background(), id, 2*time.Second)
+		if err != nil || e.Content != "text-"+id {
+			t.Fatalf("WaitFor(%s) 失败: e=%+v err=%v", id, e, err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(batches) != 2 || len(batches[0]) != 3 || len(batches[1]) != 3 {
+		t.Fatalf("6 章按 Batch=3 应拆分为 2 批各 3 章, 实际=%v", batches)
+	}
+}

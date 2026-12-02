@@ -242,3 +242,55 @@ func TestPoolRefillCooldownAndAutoMaintenance(t *testing.T) {
 		t.Fatalf("冷却到期后维护任务应自动补员槽 0: %+v", s)
 	}
 }
+
+func TestPoolResizeExpandAndShrink(t *testing.T) {
+	p, _, _ := newTestPool(t, 3, StrategyRoundRobin)
+	mustFill(t, p)
+	ctx := context.Background()
+
+	if err := p.Resize(0); err == nil {
+		t.Fatal("容量 0 应被拒绝")
+	}
+	if err := p.Resize(MaxSize + 1); err == nil {
+		t.Fatal("超过 MaxSize 应被拒绝")
+	}
+
+	// 扩容 3 -> 8，再手动补齐新槽
+	if err := p.Resize(8); err != nil {
+		t.Fatalf("Resize(8): %v", err)
+	}
+	if p.Size() != 8 {
+		t.Fatalf("Size=%d, want 8", p.Size())
+	}
+	for i := 3; i < 8; i++ {
+		if err := p.fillSlot(ctx, i); err != nil {
+			t.Fatalf("fillSlot(%d): %v", i, err)
+		}
+	}
+	if got := len(p.State().Slots); got != 8 {
+		t.Fatalf("扩容补槽后槽位数=%d, want 8", got)
+	}
+
+	// 把槽 0 标为 dead，活跃切到槽 6，再缩容到 2：应保留活跃槽 6 和另一个健康槽
+	p.mu.Lock()
+	p.state.Slots[0].Health = SlotDead
+	p.state.ActiveIndex = 6
+	activeID := p.state.Slots[6].Device.DeviceID
+	p.mu.Unlock()
+
+	if err := p.Resize(2); err != nil {
+		t.Fatalf("Resize(2): %v", err)
+	}
+	st := p.State()
+	if p.Size() != 2 || len(st.Slots) != 2 {
+		t.Fatalf("缩容后容量/槽位数异常: size=%d slots=%d", p.Size(), len(st.Slots))
+	}
+	if got := p.ActiveDevice(); got == nil || got.DeviceID != activeID {
+		t.Fatalf("缩容应保留当前活跃设备 %s, got=%+v", activeID, got)
+	}
+	for _, s := range st.Slots {
+		if s.Health != SlotHealthy {
+			t.Fatalf("缩容应优先淘汰 dead 槽: %+v", st.Slots)
+		}
+	}
+}

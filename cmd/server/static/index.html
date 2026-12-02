@@ -974,7 +974,7 @@ scrollArea.addEventListener("scroll", () => {
     }
     const i = Number(state.blocks[left].dataset.i);
     if (i !== state.idx) recordChapter(i);
-    if (state.autoNext && scrollArea.scrollHeight - scrollArea.scrollTop - scrollArea.clientHeight < 700) {
+    if (state.autoNext && scrollArea.scrollHeight - scrollArea.scrollTop - scrollArea.clientHeight < 1400) {
       loadNextIntoScroll();
     }
   });
@@ -1139,7 +1139,9 @@ function stripTitlePrefix(title, content) {
 
 // 数据通道的显示名，用于在章节标题下标注本次正文的实际来源
 const SOURCE_LABELS = {
+  "novel-service": "unidbg 通道",
   "pure-sign": "纯算通道",
+  "full-mget": "DH 保底通道",
   "app-channel": "App 通道",
   "web-channel": "网页通道",
 };
@@ -1257,11 +1259,11 @@ async function renderCurrentChapter() {
     scrollArea.scrollTop = 0;
     setBar(false);
     recordChapter(i);
+    // 先把后 5 章与前 1 章合并提交到后台批量队列，再让滚动模式挂载后续章节，避免拆成逐章慢请求。
+    await warmAround(i, 5, 1);
+    if (version !== state.renderVersion) return;
     if (prefs.mode === "scroll" && state.autoNext) {
       loadNextIntoScroll(2);
-      warmChapters(state.renderedTo + 1, 2);
-    } else {
-      warmChapters(i + 1, 3);
     }
   } catch (e) {
     if (version !== state.renderVersion) return;
@@ -1285,6 +1287,7 @@ async function appendNextChapter(version) {
     state.blocks.push(block);
     state.renderedTo = next;
     state.atEnd = next >= state.chapters.length - 1;
+    warmChapters(next + 1, 5);
     return true;
   } catch (e) {
     if (version !== state.renderVersion) return false;
@@ -1313,16 +1316,18 @@ async function loadNextIntoScroll(count = 1) {
   }
 }
 
-// 把接下来几章合并成一次批量请求提前取回，翻页时直接命中缓存。
+// 把前后章节合并成批量请求提前取回，翻页与滚动时直接命中缓存。
 // 已经预取过的章节由服务端去重，重复调用不会产生额外请求。
 const warmInFlight = new Set();
-async function warmChapters(from, count = 3) {
+async function warmIndices(indices) {
   if (!state.bookId) return;
   const ids = [];
-  for (let i = from; i < state.chapters.length && ids.length < count; i++) {
-    if (i < 0) continue;
+  const seen = new Set();
+  for (const i of indices) {
+    if (i < 0 || i >= state.chapters.length) continue;
     const id = state.chapters[i].itemId;
-    if (!id || warmInFlight.has(id)) continue;
+    if (!id || seen.has(id) || warmInFlight.has(id)) continue;
+    seen.add(id);
     ids.push(id);
   }
   if (!ids.length) return;
@@ -1333,11 +1338,29 @@ async function warmChapters(from, count = 3) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ bookId: state.bookId, itemIds: ids })
     });
-    if (j.status) updatePfBadge(j.status);
+    if (j.status) {
+      updatePfBadge(j.status);
+      if (j.status.inflight > 0) startPfPolling();
+    }
   } catch (e) {
   } finally {
     ids.forEach(id => warmInFlight.delete(id));
   }
+}
+
+function warmChapters(from, count = 5) {
+  const list = [];
+  for (let i = from; i < state.chapters.length && list.length < count; i++) {
+    if (i >= 0) list.push(i);
+  }
+  return warmIndices(list);
+}
+
+function warmAround(center, ahead = 5, behind = 1) {
+  const list = [];
+  for (let d = 1; d <= ahead; d++) list.push(center + d);
+  for (let d = 1; d <= behind; d++) list.push(center - d);
+  return warmIndices(list);
 }
 
 /* ---------- 账号面板 ---------- */

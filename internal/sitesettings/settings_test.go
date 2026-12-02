@@ -105,3 +105,31 @@ func TestSignConfigValidationAndPersist(t *testing.T) {
 		t.Fatalf("持久化读取不一致: %+v", got)
 	}
 }
+
+func TestPoolSizePersistenceAndBounds(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	s := New(path)
+	if err := s.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if s.PoolSize() != 0 {
+		t.Fatalf("未设置时默认应为 0, got=%d", s.PoolSize())
+	}
+	if err := s.SetPoolSize(0); err == nil {
+		t.Fatal("0 应被拒绝")
+	}
+	if err := s.SetPoolSize(MaxPoolSize + 1); err == nil {
+		t.Fatal("超出上限应被拒绝")
+	}
+	if err := s.SetPoolSize(8); err != nil {
+		t.Fatalf("SetPoolSize(8): %v", err)
+	}
+
+	s2 := New(path)
+	if err := s2.Load(); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if s2.PoolSize() != 8 || s2.View().PoolSize != 8 {
+		t.Fatalf("持久化设备池数量不一致: poolSize=%d view=%+v", s2.PoolSize(), s2.View())
+	}
+}

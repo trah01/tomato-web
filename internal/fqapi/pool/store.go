@@ -151,6 +151,7 @@ func (p *DevicePool) State() PoolState {
 func (p *DevicePool) Status() map[string]any {
 	st := p.State()
 	p.mu.Lock()
+	size := p.size
 	unverified := p.unverified
 	strategy := p.strategy
 	p.mu.Unlock()
@@ -176,7 +177,9 @@ func (p *DevicePool) Status() map[string]any {
 	}
 
 	out := map[string]any{
-		"size":           p.size,
+		"size":           size,
+		"minSize":        MinSize,
+		"maxSize":        MaxSize,
 		"strategy":       strategy,
 		"activeIndex":    st.ActiveIndex,
 		"healthy":        healthy,
