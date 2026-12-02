@@ -1,4 +1,7 @@
-# 用本文件夹里的代码构建并运行番茄阅读器
+# 用本文件夹里的代码构建并运行番茄阅读器（模板文件）
+#
+# 首次使用请先复制为本地 compose.yaml（已加入 .gitignore，后续 git pull 不会校验或覆盖本地修改）：
+#   cp compose.example.yaml compose.yaml
 #
 # 启动：docker compose up -d --build
 # 停止：docker compose down

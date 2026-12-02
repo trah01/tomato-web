@@ -27,3 +27,6 @@ __pycache__/
 # 设备身份（含注册得到的 device_id / install_id，不要提交）
 /data/device.json
 /data/device_pool.json
+
+# 本地 Docker Compose 配置（由 compose.example.yaml 复制生成，拉取时不校验本地改动）
+/compose.yaml

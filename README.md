@@ -29,14 +29,20 @@
 前提：电脑上已经装好 Docker（Docker Desktop 或 Docker 引擎）。
 
 1. 把本项目下载或克隆到本地，进入项目文件夹
-2. 执行：
+2. 复制编排模板生成本地 `compose.yaml`（`compose.yaml` 已加入 `.gitignore`，后续 `git pull` 不会校验或覆盖你的本地修改）：
+
+   ```bash
+   cp compose.example.yaml compose.yaml
+   ```
+
+3. 按需调整 `compose.yaml` 后执行：
 
    ```bash
    docker compose up -d --build
    ```
 
-3. 浏览器打开 <http://localhost:8080>
-4. 想停掉：`docker compose down`
+4. 浏览器打开 <http://localhost:8080>
+5. 想停掉：`docker compose down`
 
 ### 方式二：直接运行（需要 Go 1.22 或更高）
 
