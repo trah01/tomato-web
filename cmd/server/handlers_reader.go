@@ -14,10 +14,6 @@ import (
 	"github.com/local/fanqieweb/internal/fqapi/web"
 )
 
-func (s *server) unidbgAvailable() bool {
-	return s.fallbackSigner != nil && s.fallbackSigner.PrimaryAvailable()
-}
-
 func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	dev := s.api.Device()
 	resp := map[string]any{
@@ -36,51 +32,7 @@ func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		resp["deviceId"] = dev.DeviceID
 		resp["installId"] = dev.InstallID
 	}
-	signerInfo := map[string]any{
-		"pure":       true,
-		"unidbg":     s.unidbgAvailable(),
-		"serviceURL": s.signURL,
-		"novel":      s.novel != nil && s.novel.Available(),
-	}
-	if s.fallbackSigner != nil {
-		if snap := s.fallbackSigner.PrimaryBreakerSnapshot(); snap != nil {
-			signerInfo["breaker"] = snap
-		}
-	}
-	if s.novel != nil && s.novel.Breaker() != nil {
-		signerInfo["novelBreaker"] = s.novel.Breaker().Snapshot()
-	}
-	resp["signer"] = signerInfo
-	writeJSON(w, http.StatusOK, resp)
-}
-
-func (s *server) handleSignStatus(w http.ResponseWriter, r *http.Request) {
-	unidbgUp := s.unidbgAvailable()
-	mode := "pure"
-	if unidbgUp {
-		mode = "unidbg"
-	}
-	resp := map[string]any{
-		"mode":           mode,
-		"pure":           true,
-		"unidbg":         unidbgUp,
-		"serviceURL":     s.signURL,
-		"novelService":   s.novel != nil,
-		"novelAvailable": s.novel != nil && s.novel.Available(),
-		"fallbackToPure": s.fallbackSigner != nil,
-		"labels": map[string]string{
-			"pure":   "纯算签名（本地计算，无需 Java 服务）",
-			"unidbg": "unidbg 签名服务（模拟 libmetasec_ml.so，签名齐全）",
-		},
-	}
-	if s.fallbackSigner != nil {
-		if snap := s.fallbackSigner.PrimaryBreakerSnapshot(); snap != nil {
-			resp["breaker"] = snap
-		}
-	}
-	if s.novel != nil && s.novel.Breaker() != nil {
-		resp["novelBreaker"] = s.novel.Breaker().Snapshot()
-	}
+	resp["signer"] = s.signStatusSnapshot()
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -247,22 +199,41 @@ func (s *server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 
-	// 三级保底：带签名网页会话 → 匿名网页搜索 → 首页缓存书目检索
-	results, err := s.searchWithSession(ctx, q)
-	if err != nil {
-		if fbRes, fbErr := s.api.Web().Search(ctx, q); fbErr == nil {
-			results, err = fbRes, nil
+	// 五级保底：App 书城搜索 → 番茄 SDK 搜索(aid=13) → 网页会话搜索 → 网页匿名搜索 → 首页缓存书目检索
+	var (
+		results []web.SearchResult
+		err     error
+		source  string
+	)
+	if res, e := s.api.AppSearch(ctx, q); e == nil && len(res) > 0 {
+		results, source = res, "app"
+	} else {
+		err = e
+	}
+	if len(results) == 0 {
+		if res, e := s.api.FanqieSDKSearch(ctx, q); e == nil && len(res) > 0 {
+			results, err, source = res, nil, "sdk"
 		}
 	}
-	if err != nil {
+	if len(results) == 0 {
+		if res, e := s.searchWithSession(ctx, q); e == nil && len(res) > 0 {
+			results, err, source = res, nil, "web-session"
+		}
+	}
+	if len(results) == 0 {
+		if res, e := s.api.Web().Search(ctx, q); e == nil && len(res) > 0 {
+			results, err, source = res, nil, "web"
+		}
+	}
+	if len(results) == 0 {
 		homeCtx, homeCancel := context.WithTimeout(r.Context(), 8*time.Second)
 		defer homeCancel()
-		results, err = s.searchHome(homeCtx, q)
-		if err != nil {
+		homeRes, homeErr := s.searchHome(homeCtx, q)
+		if homeErr != nil && err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "站内搜索暂时不可用"})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"q": q, "results": results, "count": len(results), "scope": "home"})
+		writeJSON(w, http.StatusOK, map[string]any{"q": q, "results": homeRes, "count": len(homeRes), "scope": "home"})
 		return
 	}
 	for i := range results {
@@ -270,7 +241,7 @@ func (s *server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		results[i].Author = s.decode(results[i].Author)
 		results[i].Abstract = s.decode(results[i].Abstract)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"q": q, "results": results, "count": len(results)})
+	writeJSON(w, http.StatusOK, map[string]any{"q": q, "results": results, "count": len(results), "source": source})
 }
 
 func (s *server) searchWithSession(ctx context.Context, keyword string) ([]web.SearchResult, error) {

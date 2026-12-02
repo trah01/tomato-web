@@ -160,3 +160,17 @@ func TestRemoteSignerHealth(t *testing.T) {
 		t.Fatal("502 应判定为不可用")
 	}
 }
+
+func TestPureSignerDynamicAIDAndGorgon(t *testing.T) {
+	ps := NewPureSigner()
+	h := ps.SignRawQuery("aid=3040&device_id=123456", []byte(`{"a":1}`), true)
+	if h["x-argus"] == "" || h["x-ladon"] == "" || h["x-ss-stub"] == "" {
+		t.Fatalf("缺少基础签名头: %v", h)
+	}
+	if !strings.HasPrefix(h["x-gorgon"], "8404") || len(h["x-gorgon"]) != 44 {
+		t.Fatalf("x-gorgon 格式异常: %q", h["x-gorgon"])
+	}
+	if ps.aidFromQuery("q=test&aid=13&offset=0") != 13 {
+		t.Fatalf("应动态解析 aid=13")
+	}
+}

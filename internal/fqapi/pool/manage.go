@@ -127,7 +127,13 @@ func (p *DevicePool) Reset(ctx context.Context) error {
 	p.mu.Unlock()
 
 	p.log("设备池: 已清空，开始重新注册")
-	return p.provisionFirstLocked(ctx)
+	if err := p.provisionFirstLocked(ctx); err != nil {
+		return err
+	}
+	if d := p.ActiveDevice(); d != nil {
+		p.notifySwitch(d)
+	}
+	return nil
 }
 
 func (p *DevicePool) scheduleAutoReset() {

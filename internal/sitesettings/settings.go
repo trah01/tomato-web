@@ -73,12 +73,14 @@ type View struct {
 	Access AccessView `json:"access"`
 	TwoFA  TwoFAView  `json:"twofa"`
 	Fanqie FanqieView `json:"fanqie"`
+	Sign   Sign       `json:"sign"`
 }
 
 type diskFile struct {
 	Access     Access `json:"access"`
 	TwoFA      TwoFA  `json:"twofa"`
 	Fanqie     Fanqie `json:"fanqie"`
+	Sign       Sign   `json:"sign"`
 	SessionKey string `json:"sessionKey"`
 }
 
@@ -155,6 +157,7 @@ func (s *Settings) View() View {
 		Access: AccessView{Enabled: s.file.Access.Enabled, Username: s.file.Access.Username},
 		TwoFA:  TwoFAView{Enabled: s.file.TwoFA.Enabled},
 		Fanqie: FanqieView{Mode: s.file.Fanqie.Mode},
+		Sign:   normalizeSign(s.file.Sign),
 	}
 }
 

@@ -1,6 +1,7 @@
 package fqapi
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -17,6 +18,7 @@ import (
 	"github.com/local/fanqieweb/internal/fqapi/pool"
 	"github.com/local/fanqieweb/internal/fqapi/signer"
 	"github.com/local/fanqieweb/internal/fqapi/web"
+	"github.com/local/fanqieweb/internal/resilience"
 )
 
 const (
@@ -27,9 +29,11 @@ const (
 	devicePlatform  = "android"
 	userAgentApp    = "com.dragon.read.oversea.gp/68132 (Linux; U; Android 12; zh_CN; ANA-AN00; Build/V417IR;tt-ok/3.12.13.4-tiktok)"
 
-	baseAPI     = "https://api5-normal-sinfonlineb.fqnovel.com"
-	registerURL = "https://log5-applog.fqnovel.com/service/2/device_register/"
-	keyURL      = "https://reading.snssdk.com/reading/crypt/registerkey"
+	baseAPI           = "https://api5-normal-sinfonlineb.fqnovel.com"
+	snssdkRegisterURL = "https://log.snssdk.com/service/2/device_register/"
+	alertCheckURL     = "https://ichannel.snssdk.com/service/2/app_alert_check/"
+	registerURL       = "https://log5-applog.fqnovel.com/service/2/device_register/"
+	keyURL            = "https://reading.snssdk.com/reading/crypt/registerkey"
 )
 
 // APIError 表示上游返回的错误。
@@ -45,11 +49,11 @@ func (e *APIError) Error() string {
 
 // Client 是番茄 API 客户端，整合签名器、设备池、内容接口与网页端公开接口。
 type Client struct {
-	http   *http.Client
-	signer signer.Signer
-	web    *web.Client
+	http *http.Client
+	web  *web.Client
 
 	mu     sync.RWMutex
+	signer signer.Signer
 	device *Device
 	key    string
 	pool   *pool.DevicePool
@@ -98,7 +102,21 @@ func (c *Client) Close() {
 func (c *Client) Web() *web.Client { return c.web }
 
 // Signer 返回当前使用的签名器。
-func (c *Client) Signer() signer.Signer { return c.signer }
+func (c *Client) Signer() signer.Signer {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.signer
+}
+
+// SetSigner 运行时热替换签名器（供前端切换纯算/unidbg 渠道使用）。
+func (c *Client) SetSigner(sg signer.Signer) {
+	if sg == nil {
+		sg = signer.NewPureSigner()
+	}
+	c.mu.Lock()
+	c.signer = sg
+	c.mu.Unlock()
+}
 
 // UsePool 把设备池挂到客户端；传 nil 取消。
 func (c *Client) UsePool(p *pool.DevicePool) {
@@ -125,6 +143,10 @@ func (c *Client) NewDevicePool(path string, size int, strategy pool.Strategy, lo
 			if err := c.registerDevice(ctx, dev); err != nil {
 				return nil, fmt.Errorf("设备注册失败: %w", err)
 			}
+			// 激活设备后再稍等片刻挂权益（对齐 tomato-supermarket 注册时序）。
+			c.appAlertCheck(ctx, dev)
+			_ = resilience.SleepContext(ctx, 1500*time.Millisecond)
+
 			st := stateFromDevice(dev)
 			slot := &pool.PoolSlot{
 				Device:       st,
@@ -227,14 +249,13 @@ func (c *Client) LoadDevice(st *pool.DeviceState) {
 	c.setDeviceAndKey(dev, "")
 }
 
-// ---- 设备注册与密钥 ----
-
-// Register 生成随机设备并完成注册，成功后缓存到 Client。
+// Register 生成随机设备并完成注册与激活，成功后缓存到 Client。
 func (c *Client) Register(ctx context.Context) (*Device, error) {
 	dev := randomDevice()
 	if err := c.registerDevice(ctx, dev); err != nil {
 		return nil, err
 	}
+	c.appAlertCheck(ctx, dev)
 	c.setDeviceAndKey(dev, "")
 	return dev, nil
 }
@@ -308,33 +329,20 @@ func (c *Client) batchFullOnce(ctx context.Context, sess *pool.Session, itemIDs 
 	q.Set("channel", "0")
 	q.Set("device_platform", devicePlatform)
 	q.Set("device_id", dev.DeviceID)
-	q.Set("device_type", dev.Model)
-	q.Set("os_version", dev.OSVersion)
-	q.Set("version_code", versionCode)
-	q.Set("update_version_code", updateVersionCd)
+	q.Set("device_type", "Honor10")
+	q.Set("os_version", "0")
+	q.Set("version_code", "66.9")
 	q.Set("book_id", bookID)
 	q.Set("item_ids", strings.Join(itemIDs, ","))
 	q.Set("novel_text_type", "1")
 	q.Set("req_type", "1")
 
-	now := time.Now().UnixMilli()
 	target := baseAPI + "/reading/reader/batch_full/v?" + q.Encode()
 	hdr := map[string]string{
-		"User-Agent":                userAgentApp,
-		"Accept":                    "application/json; charset=utf-8,application/x-protobuf",
-		"Accept-Encoding":           "gzip",
-		"Cookie":                    dev.Cookie(),
-		"X-Xs-From-Web":             "0",
-		"X-Vc-Bdturing-Sdk-Version": "3.7.2.cn",
-		"X-Reading-Request":         fmt.Sprintf("%d-1106737160", now),
-		"Sdk-Version":               "2",
-		"X-Tt-Store-Region-Src":     "did",
-		"X-Tt-Store-Region":         "cn-zj",
-		"Lc":                        "101",
-		"X-Ss-Req-Ticket":           strconv.FormatInt(now, 10),
-		"Passport-Sdk-Version":      "50564",
+		"User-Agent":      appReadUA,
+		"Accept-Encoding": "gzip",
 	}
-	for k, v := range c.signForURL(ctx, target, q, dev.Cookie(), nil) {
+	for k, v := range c.signForURL(ctx, target, q, "", nil) {
 		hdr[k] = v
 	}
 
@@ -371,13 +379,17 @@ func (c *Client) batchFullOnce(ctx context.Context, sess *pool.Session, itemIDs 
 // ---- 公共 HTTP / 签名辅助 ----
 
 func (c *Client) signForURL(ctx context.Context, target string, q url.Values, cookie string, body []byte) map[string]string {
-	return signer.SignURL(ctx, c.signer, target, q, cookie, body)
+	return signer.SignURL(ctx, c.Signer(), target, q, cookie, body)
+}
+
+func (c *Client) signForURLWithGorgon(ctx context.Context, target string, q url.Values, cookie string, body []byte) map[string]string {
+	return signer.SignURLWithOptions(ctx, c.Signer(), target, q, cookie, body, true)
 }
 
 func (c *Client) doRaw(ctx context.Context, method, target string, hdr map[string]string, body []byte) ([]byte, int, error) {
 	var bodyReader io.Reader
 	if len(body) > 0 {
-		bodyReader = strings.NewReader(string(body))
+		bodyReader = bytes.NewReader(body)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, target, bodyReader)
 	if err != nil {
@@ -404,4 +416,8 @@ func (c *Client) doRaw(ctx context.Context, method, target string, hdr map[strin
 		return nil, resp.StatusCode, readErr
 	}
 	return raw, resp.StatusCode, nil
+}
+
+func formatInt64(v int64) string {
+	return strconv.FormatInt(v, 10)
 }

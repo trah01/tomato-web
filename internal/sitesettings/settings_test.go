@@ -1,6 +1,7 @@
 package sitesettings
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -73,5 +74,34 @@ func TestTOTPVector(t *testing.T) {
 	}
 	if VerifyTOTP(secret, "000000", time.Unix(59, 0)) {
 		t.Fatal("VerifyTOTP 不应接受错误验证码")
+	}
+}
+
+func TestSignConfigValidationAndPersist(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	s := New(path)
+	if err := s.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := s.SignConfig(); got.Mode != SignModePure {
+		t.Fatalf("默认签名模式 = %q, 期望 pure", got.Mode)
+	}
+	if err := s.SetSign(Sign{Mode: SignModeAuto, ServiceURL: ""}); err == nil {
+		t.Fatal("auto 模式缺少地址应报错")
+	}
+	if err := s.SetSign(Sign{Mode: SignModeUnidbg, ServiceURL: "not-a-url"}); err == nil {
+		t.Fatal("非法 URL 应报错")
+	}
+	if err := s.SetSign(Sign{Mode: SignModeAuto, ServiceURL: "http://127.0.0.1:9999/"}); err != nil {
+		t.Fatalf("合法配置保存失败: %v", err)
+	}
+
+	s2 := New(path)
+	if err := s2.Load(); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	got := s2.SignConfig()
+	if got.Mode != SignModeAuto || got.ServiceURL != "http://127.0.0.1:9999" {
+		t.Fatalf("持久化读取不一致: %+v", got)
 	}
 }

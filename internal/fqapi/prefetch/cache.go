@@ -156,10 +156,17 @@ func (c *Cache) Close() {
 	c.mu.Unlock()
 }
 
-// SetNovel 挂上 unidbg 正文服务通道；传 nil 取消。
+// SetNovel 挂上 unidbg 正文服务通道（非严格模式）；传 nil 取消。
 func (c *Cache) SetNovel(n *fqapi.NovelService) {
 	if c.source != nil {
 		c.source.SetNovel(n)
+	}
+}
+
+// SetNovelMode 运行时热更新 unidbg 正文服务及是否仅走远程模式。
+func (c *Cache) SetNovelMode(n *fqapi.NovelService, strict bool) {
+	if c.source != nil {
+		c.source.SetNovelMode(n, strict)
 	}
 }
 

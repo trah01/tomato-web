@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/local/fanqieweb/internal/fqapi/pool"
 	"github.com/local/fanqieweb/internal/fqapi/web"
@@ -16,6 +17,7 @@ import (
 const (
 	SourceNovelService = "novel-service" // unidbg 正文服务（签名齐全）
 	SourcePureSign     = "pure-sign"     // 纯算签名 + App 内容接口
+	SourceFullMget     = "full-mget"     // novelfm DH 握手纯算保底通道
 	SourceAppChannel   = "app-channel"   // App 批量接口备用参数
 	SourceWebChannel   = "web-channel"   // 网页接口（免签兜底）
 )
@@ -131,16 +133,20 @@ func containsRateHint(s string) bool {
 	return false
 }
 
-// ChapterSource 把章节四级取数与保底切换集中在一处：
+// ChapterSource 把章节取数与多级保底切换集中在一处：
 //
-//	1) unidbg 正文服务（内置熔断器，故障时 0ms 跳过）
-//	2) 纯算签名通道（自动设备轮询 + 异常软切换/判 dead 切换）
-//	3) App 批量备用参数（同一会话原子解密；若设备池已耗尽则直接跳过）
-//	4) 网页免签保底通道（不依赖设备与签名；锁章预览不会触发全局风控冷却）
+//	1) unidbg 正文服务（内置熔断器；strict 模式下不回退本地通道）
+//	2) 纯算签名通道（full/v + batch_full/v，自动设备轮询与异常切换）
+//	3) novelfm DH 握手通道（full/mget/v1，不依赖 registerkey）
+//	4) App 批量备用通道（同一会话原子解密）
+//	5) 网页免签保底通道
 type ChapterSource struct {
 	Local   *Client
-	Novel   *NovelService
 	Decoder interface{ Decode(string) string }
+
+	mu          sync.RWMutex
+	novel       *NovelService
+	strictNovel bool
 }
 
 // NewChapterSource 创建取章器。
@@ -148,24 +154,39 @@ func NewChapterSource(local *Client, decoder interface{ Decode(string) string })
 	return &ChapterSource{Local: local, Decoder: decoder}
 }
 
-// SetNovel 挂上 unidbg 正文服务通道；传 nil 取消。
+// SetNovel 挂上 unidbg 正文服务通道（非严格模式，失败自动回退纯算）；传 nil 取消。
 func (cs *ChapterSource) SetNovel(n *NovelService) {
-	cs.Novel = n
+	cs.SetNovelMode(n, false)
+}
+
+// SetNovelMode 运行时热更新 unidbg 正文服务与是否严格只走远程。
+func (cs *ChapterSource) SetNovelMode(n *NovelService, strict bool) {
+	cs.mu.Lock()
+	cs.novel = n
+	cs.strictNovel = strict && n != nil
+	cs.mu.Unlock()
+}
+
+func (cs *ChapterSource) novelConfig() (*NovelService, bool) {
+	cs.mu.RLock()
+	defer cs.mu.RUnlock()
+	return cs.novel, cs.strictNovel
 }
 
 // Fetch 依次尝试各通道，返回已解密、已做字体还原的正文与来源。
 func (cs *ChapterSource) Fetch(ctx context.Context, bookID, itemID string) (string, string, error) {
 	fail := &SourceError{}
-	if cs.Local == nil && cs.Novel == nil {
+	novel, strictNovel := cs.novelConfig()
+	if cs.Local == nil && novel == nil {
 		return "", "", &SourceError{Reasons: []string{"未配置数据源"}}
 	}
 
 	// 1) unidbg 正文服务
-	if cs.Novel != nil {
+	if novel != nil {
 		if ctx.Err() != nil {
 			return "", "", ctx.Err()
 		}
-		res, err := cs.Novel.FetchChapter(ctx, bookID, itemID)
+		res, err := novel.FetchChapter(ctx, bookID, itemID)
 		switch {
 		case err != nil:
 			fail.Reasons = append(fail.Reasons, "正文服务: "+err.Error())
@@ -175,12 +196,15 @@ func (cs *ChapterSource) Fetch(ctx context.Context, bookID, itemID string) (stri
 		default:
 			return cs.decode(res.Content), SourceNovelService, nil
 		}
+		if strictNovel {
+			return "", "", fail
+		}
 	}
 	if cs.Local == nil {
 		return "", "", fail
 	}
 
-	// 2) 纯算签名通道（含设备池轮询与异常切换）
+	// 2) 纯算签名通道（full/v + batch_full/v）
 	poolExhausted := false
 	if ctx.Err() != nil {
 		return "", "", ctx.Err()
@@ -196,7 +220,21 @@ func (cs *ChapterSource) Fetch(ctx context.Context, bookID, itemID string) (stri
 		fail.Reasons = append(fail.Reasons, "纯算通道: 正文为空")
 	}
 
-	// 3) App 接口备用参数（设备池已耗尽时跳过，直接走免签网页兜底）
+	// 3) novelfm DH 握手保底（不依赖 registerkey，bookId 存在且设备池未耗尽时启用）
+	if !poolExhausted && bookID != "" && ctx.Err() == nil {
+		got, err := cs.Local.FetchContentFullMget(ctx, bookID, []string{itemID})
+		if err != nil {
+			fail.Reasons = append(fail.Reasons, "DH通道: "+err.Error())
+			fail.RateLimited = fail.RateLimited || isThrottleCause(err)
+			poolExhausted = poolExhausted || errors.Is(err, pool.ErrExhausted)
+		} else if plain := got[itemID]; plain != "" {
+			if cleaned := CleanContent(plain); strings.TrimSpace(cleaned) != "" {
+				return cs.decode(cleaned), SourceFullMget, nil
+			}
+		}
+	}
+
+	// 4) App 批量备用通道
 	if !poolExhausted && ctx.Err() == nil {
 		plains, err := cs.Local.BatchFullDecrypted(ctx, []string{itemID}, bookID)
 		if err != nil {
@@ -209,7 +247,7 @@ func (cs *ChapterSource) Fetch(ctx context.Context, bookID, itemID string) (stri
 		}
 	}
 
-	// 4) 网页免签保底通道
+	// 5) 网页免签保底通道
 	if ctx.Err() != nil {
 		return "", "", ctx.Err()
 	}
@@ -224,7 +262,6 @@ func (cs *ChapterSource) Fetch(ctx context.Context, bookID, itemID string) (stri
 			case strings.TrimSpace(cleaned) == "":
 				fail.Reasons = append(fail.Reasons, "网页通道: 正文为空")
 			case locked && len([]rune(cleaned)) < previewLimit:
-				// 锁章仅预览并非风控限流，不要触发全局冷却。
 				fail.Reasons = append(fail.Reasons, "网页通道: 该章节仅返回预览")
 			default:
 				return cs.decode(cleaned), SourceWebChannel, nil
@@ -236,14 +273,12 @@ func (cs *ChapterSource) Fetch(ctx context.Context, bookID, itemID string) (stri
 }
 
 // FetchBatch 批量取章，返回「itemId → 已清洗正文」与主要来源。
-//
-// 若 unidbg 正文服务在批量循环中熔断或不可达，立即短路剩余章节并整体切换到 batch_full 保底，
-// 避免 N 章串行等满 N 次超时。
 func (cs *ChapterSource) FetchBatch(ctx context.Context, bookID string, itemIDs []string) (map[string]string, string, error) {
 	if len(itemIDs) == 0 {
 		return map[string]string{}, SourceAppChannel, nil
 	}
-	if cs.Local == nil && cs.Novel == nil {
+	novel, strictNovel := cs.novelConfig()
+	if cs.Local == nil && novel == nil {
 		return nil, "", &SourceError{Reasons: []string{"未配置数据源"}}
 	}
 
@@ -251,21 +286,21 @@ func (cs *ChapterSource) FetchBatch(ctx context.Context, bookID string, itemIDs 
 	fail := &SourceError{}
 	source := ""
 
-	// 1) unidbg 正文服务逐章取；服务熔断/宕机立即短路交给 batch_full。
-	if cs.Novel != nil {
+	// 1) unidbg 正文服务逐章取；服务熔断/宕机立即短路。
+	if novel != nil {
 		for _, id := range itemIDs {
 			if ctx.Err() != nil {
 				break
 			}
-			if !cs.Novel.Available() {
+			if !novel.Available() {
 				fail.Reasons = append(fail.Reasons, "正文服务: 通道已熔断，跳过剩余批量章节")
 				break
 			}
-			res, err := cs.Novel.FetchChapter(ctx, bookID, id)
+			res, err := novel.FetchChapter(ctx, bookID, id)
 			if err != nil {
 				fail.Reasons = append(fail.Reasons, "正文服务: "+err.Error())
 				fail.RateLimited = fail.RateLimited || isThrottleCause(err)
-				if ClassifyError(err) == ErrKindUpstreamDown || !cs.Novel.Available() {
+				if ClassifyError(err) == ErrKindUpstreamDown || !novel.Available() {
 					break
 				}
 				continue
@@ -277,30 +312,55 @@ func (cs *ChapterSource) FetchBatch(ctx context.Context, bookID string, itemIDs 
 			out[id] = text
 			source = SourceNovelService
 		}
+		if strictNovel {
+			if len(out) > 0 {
+				return out, source, nil
+			}
+			return nil, "", fail
+		}
 	}
 
-	// 2) 缺失章节走 batch_full（同一设备会话原子解密）
+	// 2) 缺失章节走 batch_full + full/mget DH 保底
 	if cs.Local != nil && ctx.Err() == nil {
-		missing := make([]string, 0, len(itemIDs))
-		for _, id := range itemIDs {
-			if _, ok := out[id]; !ok {
-				missing = append(missing, id)
+		collectMissing := func() []string {
+			missing := make([]string, 0, len(itemIDs))
+			for _, id := range itemIDs {
+				if _, ok := out[id]; !ok {
+					missing = append(missing, id)
+				}
 			}
+			return missing
 		}
-		if len(missing) > 0 {
+
+		if missing := collectMissing(); len(missing) > 0 {
 			got, err := cs.Local.BatchFullDecrypted(ctx, missing, bookID)
 			if err != nil {
 				fail.Reasons = append(fail.Reasons, "批量通道: "+err.Error())
 				fail.RateLimited = fail.RateLimited || isThrottleCause(err)
 			} else {
 				for id, plain := range got {
-					text := cs.decode(CleanContent(plain))
-					if strings.TrimSpace(text) == "" {
-						continue
+					if text := cs.decode(CleanContent(plain)); strings.TrimSpace(text) != "" {
+						out[id] = text
+						if source == "" {
+							source = SourceAppChannel
+						}
 					}
-					out[id] = text
-					if source == "" {
-						source = SourceAppChannel
+				}
+			}
+		}
+
+		if missing := collectMissing(); len(missing) > 0 && bookID != "" && ctx.Err() == nil {
+			got, err := cs.Local.FetchContentFullMget(ctx, bookID, missing)
+			if err != nil {
+				fail.Reasons = append(fail.Reasons, "DH批量通道: "+err.Error())
+				fail.RateLimited = fail.RateLimited || isThrottleCause(err)
+			} else {
+				for id, plain := range got {
+					if text := cs.decode(CleanContent(plain)); strings.TrimSpace(text) != "" {
+						out[id] = text
+						if source == "" {
+							source = SourceFullMget
+						}
 					}
 				}
 			}
@@ -348,11 +408,7 @@ func CleanContent(html string) string {
 		s = strings.ReplaceAll(s, tag, "\n")
 	}
 	s = reTags.ReplaceAllString(s, "")
-	s = strings.ReplaceAll(s, "&nbsp;", " ")
-	s = strings.ReplaceAll(s, "&amp;", "&")
-	s = strings.ReplaceAll(s, "&lt;", "<")
-	s = strings.ReplaceAll(s, "&gt;", ">")
-	s = strings.ReplaceAll(s, "&quot;", `"`)
+	s = strings.NewReplacer("&nbsp;", " ", "&amp;", "&", "&lt;", "<", "&gt;", ">", "&quot;", `"`).Replace(s)
 	s = reSpaces.ReplaceAllString(s, "")
 
 	lines := strings.Split(s, "\n")

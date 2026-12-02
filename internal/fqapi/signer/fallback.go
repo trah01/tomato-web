@@ -46,14 +46,39 @@ func (f *FallbackSigner) SignURI(target string, q url.Values, cookie string, bod
 	return f.SignURIContext(context.Background(), target, q, cookie, body)
 }
 
-// SignURIContext 实现 ContextURISigner。
-func (f *FallbackSigner) SignURIContext(ctx context.Context, target string, q url.Values, cookie string, body []byte) map[string]string {
+// SignURIWithOptions 支持在主签名器不可用时向保底签名器透传 withGorgon。
+func (f *FallbackSigner) SignURIWithOptions(ctx context.Context, target string, q url.Values, cookie string, body []byte, withGorgon bool) map[string]string {
 	if f.Primary != nil {
-		if h := SignURL(ctx, f.Primary, target, q, cookie, body); len(h) > 0 {
+		if h := SignURLWithOptions(ctx, f.Primary, target, q, cookie, body, withGorgon); len(h) > 0 {
 			return h
 		}
 	}
-	return SignURL(ctx, f.Fallback, target, q, cookie, body)
+	if f.Fallback == nil {
+		return nil
+	}
+	return SignURLWithOptions(ctx, f.Fallback, target, q, cookie, body, withGorgon)
+}
+
+// SignURIContext 实现 ContextURISigner。
+func (f *FallbackSigner) SignURIContext(ctx context.Context, target string, q url.Values, cookie string, body []byte) map[string]string {
+	return f.SignURIWithOptions(ctx, target, q, cookie, body, false)
+}
+
+// SignRawQuery 实现 RawQuerySigner：优先远程签名，否则由 Fallback 按原始查询串签名（支持 withGorgon）。
+func (f *FallbackSigner) SignRawQuery(rawQuery string, body []byte, withGorgon bool) map[string]string {
+	if f.Fallback == nil {
+		return nil
+	}
+	if rqs, ok := f.Fallback.(RawQuerySigner); ok {
+		return rqs.SignRawQuery(rawQuery, body, withGorgon)
+	}
+	q, _ := url.ParseQuery(rawQuery)
+	if len(body) > 0 {
+		if bs, ok := f.Fallback.(BodySigner); ok {
+			return bs.SignBody(q, body)
+		}
+	}
+	return f.Fallback.Sign(q, "")
 }
 
 // PrimaryAvailable 返回主签名器当前是否未熔断。

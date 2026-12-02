@@ -33,6 +33,11 @@ type ContextURISigner interface {
 	SignURIContext(ctx context.Context, target string, q url.Values, cookie string, body []byte) map[string]string
 }
 
+// RawQuerySigner 按原始查询串精确签名（避免 url.Values.Encode 重排参数顺序），可选附带 x-gorgon。
+type RawQuerySigner interface {
+	SignRawQuery(rawQuery string, body []byte, withGorgon bool) map[string]string
+}
+
 // MD5Hex 返回小写十六进制 MD5，用于 x-ss-stub 请求头。
 func MD5Hex(s string) string {
 	sum := md5.Sum([]byte(s)) // pi-lens-ignore: go-weak-hash -- 上游协议规定用 MD5 作请求体摘要
@@ -52,26 +57,42 @@ func NewPureSigner() *PureSigner {
 
 // Sign 实现 Signer：GET 请求（无请求体）。
 func (p *PureSigner) Sign(q url.Values, cookie string) map[string]string {
-	return p.sign(q, nil)
+	return p.signRaw(q.Encode(), nil, false)
 }
 
 // SignBody 实现 BodySigner：带请求体的 POST。
 func (p *PureSigner) SignBody(q url.Values, body []byte) map[string]string {
-	return p.sign(q, body)
+	return p.signRaw(q.Encode(), body, false)
 }
 
-func (p *PureSigner) sign(q url.Values, body []byte) map[string]string {
-	aid := p.AID
-	if aid == 0 {
-		aid = 1967
+// SignRawQuery 实现 RawQuerySigner：严格按实际发出的 rawQuery 签名。
+func (p *PureSigner) SignRawQuery(rawQuery string, body []byte, withGorgon bool) map[string]string {
+	return p.signRaw(rawQuery, body, withGorgon)
+}
+
+func (p *PureSigner) aidFromQuery(rawQuery string) int64 {
+	if rawQuery != "" {
+		if q, err := url.ParseQuery(rawQuery); err == nil {
+			if v := q.Get("aid"); v != "" {
+				if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+					return n
+				}
+			}
+		}
 	}
+	if p.AID > 0 {
+		return p.AID
+	}
+	return 1967
+}
+
+func (p *PureSigner) signRaw(rawQuery string, body []byte, withGorgon bool) map[string]string {
+	aid := p.aidFromQuery(rawQuery)
 	lc := p.LicenseID
 	if lc == 0 {
 		lc = 1611921764
 	}
-
 	ts := time.Now().Unix()
-	query := q.Encode()
 
 	stub := ""
 	if len(body) > 0 {
@@ -79,30 +100,48 @@ func (p *PureSigner) sign(q url.Values, body []byte) map[string]string {
 		stub = hex.EncodeToString(sum[:])
 	}
 
+	deviceID := ""
+	if rawQuery != "" {
+		if q, err := url.ParseQuery(rawQuery); err == nil {
+			deviceID = q.Get("device_id")
+		}
+	}
+
 	out := map[string]string{
 		"x-ss-req-ticket": strconv.FormatInt(ts*1000, 10),
 		"x-khronos":       strconv.FormatInt(ts, 10),
 		"x-ladon":         fqsign.LadonEncrypt(ts, lc, aid, randomBytes(4)),
 		"x-argus": fqsign.Argus(fqsign.ArgusOptions{
-			QueryString: query,
+			QueryString: rawQuery,
 			StubHex:     stub,
 			Timestamp:   ts,
 			AID:         aid,
 			LicenseID:   lc,
-			DeviceID:    q.Get("device_id"),
+			DeviceID:    deviceID,
 			RandField:   randomInt32(),
 		}),
 	}
 	if stub != "" {
 		out["x-ss-stub"] = stub
 	}
+	if withGorgon {
+		out["x-gorgon"] = fqsign.Gorgon(rawQuery, ts)
+	}
 	return out
 }
 
-// SignURL 统一签名入口：ContextURISigner → URISigner → BodySigner → Sign。
+// SignURL 统一签名入口：优先按完整 URL 送远程签名，失败或纯算时精确按原始查询串签名。
 func SignURL(ctx context.Context, sg Signer, target string, q url.Values, cookie string, body []byte) map[string]string {
+	return SignURLWithOptions(ctx, sg, target, q, cookie, body, false)
+}
+
+// SignURLWithOptions 支持按原始查询串与可选 x-gorgon 进行签名。
+func SignURLWithOptions(ctx context.Context, sg Signer, target string, q url.Values, cookie string, body []byte, withGorgon bool) map[string]string {
 	if sg == nil {
 		return nil
+	}
+	if f, ok := sg.(*FallbackSigner); ok {
+		return f.SignURIWithOptions(ctx, target, q, cookie, body, withGorgon)
 	}
 	if cus, ok := sg.(ContextURISigner); ok {
 		if h := cus.SignURIContext(ctx, target, q, cookie, body); len(h) > 0 {
@@ -111,6 +150,17 @@ func SignURL(ctx context.Context, sg Signer, target string, q url.Values, cookie
 	}
 	if us, ok := sg.(URISigner); ok {
 		if h := us.SignURI(target, q, cookie, body); len(h) > 0 {
+			return h
+		}
+	}
+	if rqs, ok := sg.(RawQuerySigner); ok {
+		rawQuery := ""
+		if u, err := url.Parse(target); err == nil && u.RawQuery != "" {
+			rawQuery = u.RawQuery
+		} else if q != nil {
+			rawQuery = q.Encode()
+		}
+		if h := rqs.SignRawQuery(rawQuery, body, withGorgon); len(h) > 0 {
 			return h
 		}
 	}

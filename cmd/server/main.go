@@ -47,38 +47,19 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// 1) 签名链路：配置了 unidbg 服务时始终挂入熔断保底链。
-	// 启动时未就绪只打开熔断器（立刻走纯算不阻塞），等侧车启动后自动半开探测恢复。
-	pureSigner := signer.NewPureSigner()
-	var activeSigner signer.Signer = pureSigner
-	var fallbackSigner *signer.FallbackSigner
-	if *signService != "" {
-		rs := signer.NewRemoteSigner(*signService, 15*time.Second)
-		hctx, hcancel := context.WithTimeout(ctx, 4*time.Second)
-		if err := rs.Health(hctx); err != nil {
-			rs.Breaker().TripOpen("启动探活失败: " + err.Error())
-			logger.Printf("签名服务暂未就绪（%v），已先回退纯算，冷却后自动探测恢复", err)
-		} else {
-			logger.Printf("签名服务已连接: %s（优先 unidbg，异常自动熔断回退纯算）", *signService)
-		}
-		hcancel()
-		fallbackSigner = &signer.FallbackSigner{Primary: rs, Fallback: pureSigner}
-		activeSigner = fallbackSigner
+	// 1) 先加载站点设置（含持久化的签名渠道配置）
+	settings := sitesettings.New(*settingsFile)
+	if err := settings.Load(); err != nil {
+		logger.Fatalf("站点设置加载失败: %v", err)
 	}
-	api := fqapi.New(fqapi.Options{Timeout: *timeout, Signer: activeSigner})
+	view := settings.View()
+	logger.Printf("站点设置: 访问密码 %s，两步验证 %s，番茄账号绑定 %s",
+		enabledText(view.Access.Enabled), enabledText(view.TwoFA.Enabled), view.Fanqie.Mode)
+
+	// 2) 初始化客户端与设备池
+	api := fqapi.New(fqapi.Options{Timeout: *timeout, Signer: signer.NewPureSigner()})
 	defer api.Close()
 
-	// 2) 正文服务通道（同样内置熔断器，未就绪时自动跳过并在恢复后接管）
-	var novel *fqapi.NovelService
-	novelAddr := firstNonEmpty(*novelService, *signService)
-	if novelAddr != "" {
-		novel = fqapi.NewNovelService(novelAddr, 45*time.Second)
-		if fallbackSigner != nil && !fallbackSigner.PrimaryAvailable() && *novelService == "" {
-			novel.Breaker().TripOpen("启动探活失败，等待冷却恢复")
-		}
-	}
-
-	// 3) 设备池：支持 round-robin / sticky 调度、内存密钥缓存、自动补员与异常切换。
 	var devPool *pool.DevicePool
 	if *devicePool != "" {
 		strategy := pool.ParseStrategy(*poolStrategy)
@@ -90,39 +71,6 @@ func main() {
 			logger.Printf("旧设备身份迁移失败: %v", err)
 		}
 		api.UsePool(devPool)
-
-		if novel != nil {
-			devPool.SetOnSwitch(func(st *pool.DeviceState) {
-				syncCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-				defer cancel()
-				err := novel.UpdateDevice(syncCtx, fqapi.SignerDevice{
-					DeviceID:    st.DeviceID,
-					InstallID:   st.InstallID,
-					CDID:        st.CDID,
-					DeviceBrand: st.Brand,
-					DeviceType:  st.Model,
-					OSVersion:   st.OSVersion,
-					Resolution:  st.Resolution,
-					DPI:         st.DPI,
-				})
-				if err != nil {
-					logger.Printf("同步设备到签名服务失败: %v", err)
-					return
-				}
-				logger.Printf("已把设备 %s 同步到签名服务", st.DeviceID)
-			})
-		}
-
-		go func() {
-			initCtx, initCancel := context.WithTimeout(ctx, 90*time.Second)
-			defer initCancel()
-			if err := devPool.Ensure(initCtx); err != nil {
-				logger.Printf("设备池初始化失败（首个请求会再试）: %v", err)
-			} else {
-				logger.Printf("设备池就绪：%s", devPool.Summary())
-			}
-			devPool.StartBackground(ctx)
-		}()
 	} else if *deviceFile != "" {
 		if st, err := pool.LoadDeviceFile(*deviceFile); err != nil {
 			logger.Printf("设备身份读取失败（将重新注册）: %v", err)
@@ -132,7 +80,7 @@ func main() {
 		}
 	}
 
-	// 4) 字体映射表与预取缓存
+	// 3) 字体映射表与预取缓存
 	dec := font.New()
 	loaded, err := loadFontMap(dec, *fontPath)
 	switch {
@@ -158,41 +106,59 @@ func main() {
 		Logger:     logger.Printf,
 	})
 	defer pf.Close()
-	if novel != nil {
-		pf.SetNovel(novel)
-		logger.Printf("正文通道: 优先 unidbg 正文服务（%s），异常自动熔断回退纯算/网页", novelAddr)
-	}
 	windowLabel := "只取当前章"
 	if *pfWindow > 0 {
 		windowLabel = "前后 " + strconv.Itoa(*pfWindow) + " 章"
 	}
 	logger.Printf("正文缓存已启用：%s，%d 并发，%dms 间隔，批量 %d 章/请求", windowLabel, *pfWorkers, *pfDelayMs, *pfBatch)
 
-	// 5) 站点设置与账号管理
-	settings := sitesettings.New(*settingsFile)
-	if err := settings.Load(); err != nil {
-		logger.Fatalf("站点设置加载失败: %v", err)
-	}
-	view := settings.View()
-	logger.Printf("站点设置: 访问密码 %s，两步验证 %s，番茄账号绑定 %s",
-		enabledText(view.Access.Enabled), enabledText(view.TwoFA.Enabled), view.Fanqie.Mode)
-
 	srv := &server{
-		rootCtx:        ctx,
-		api:            api,
-		prefetch:       pf,
-		web:            web.NewSession(time.Duration(*timeout) * time.Second),
-		dec:            dec,
-		bookID:         defaultBookID,
-		logger:         logger,
-		loginGuard:     newLoginGuard(),
-		deviceFile:     *deviceFile,
-		pool:           devPool,
-		signURL:        *signService,
-		fallbackSigner: fallbackSigner,
-		novel:          novel,
-		settings:       settings,
-		fanqie:         account.NewManager(account.New(*accountFile), settings),
+		rootCtx:    ctx,
+		api:        api,
+		prefetch:   pf,
+		web:        web.NewSession(time.Duration(*timeout) * time.Second),
+		dec:        dec,
+		bookID:     defaultBookID,
+		logger:     logger,
+		loginGuard: newLoginGuard(),
+		deviceFile: *deviceFile,
+		pool:       devPool,
+		settings:   settings,
+		fanqie:     account.NewManager(account.New(*accountFile), settings),
+	}
+
+	// 4) 应用签名渠道配置：优先使用站点设置里已保存的配置，其次回退命令行/环境变量。
+	signCfg := settings.SignConfig()
+	if signCfg.Mode == sitesettings.SignModePure && signCfg.ServiceURL == "" && *signService != "" {
+		signCfg = sitesettings.Sign{
+			Mode:       sitesettings.SignModeAuto,
+			ServiceURL: *signService,
+			NovelURL:   *novelService,
+		}
+	}
+	reachable, healthErr := srv.applySignConfig(ctx, signCfg)
+	switch signCfg.Mode {
+	case sitesettings.SignModeAuto, sitesettings.SignModeUnidbg:
+		if reachable {
+			logger.Printf("签名渠道已启用: %s（%s）", signCfg.Mode, signCfg.ServiceURL)
+		} else {
+			logger.Printf("签名渠道 %s 暂未就绪（%v），冷却后将自动探测恢复", signCfg.Mode, healthErr)
+		}
+	default:
+		logger.Printf("签名渠道: pure（本地纯算）")
+	}
+
+	if devPool != nil {
+		go func() {
+			initCtx, initCancel := context.WithTimeout(ctx, 90*time.Second)
+			defer initCancel()
+			if err := devPool.Ensure(initCtx); err != nil {
+				logger.Printf("设备池初始化失败（首个请求会再试）: %v", err)
+			} else {
+				logger.Printf("设备池就绪：%s", devPool.Summary())
+			}
+			devPool.StartBackground(ctx)
+		}()
 	}
 
 	if srv.fanqie.Server() != nil {

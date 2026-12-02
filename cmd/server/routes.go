@@ -33,7 +33,10 @@ type server struct {
 
 	pool *pool.DevicePool
 
+	signMu         sync.RWMutex
+	signMode       string
 	signURL        string
+	novelURL       string
 	fallbackSigner *signer.FallbackSigner
 	novel          *fqapi.NovelService
 
@@ -65,6 +68,7 @@ func (s *server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/settings/2fa/enable", s.handleSettings2FAEnable)
 	mux.HandleFunc("/api/settings/2fa/disable", s.handleSettings2FADisable)
 	mux.HandleFunc("/api/settings/fanqie", s.handleSettingsFanqie)
+	mux.HandleFunc("/api/settings/sign", s.handleSettingsSign)
 
 	fileServer := http.FileServer(http.FS(sub))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {

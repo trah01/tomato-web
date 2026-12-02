@@ -7,36 +7,21 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
+	"github.com/local/fanqieweb/internal/fqapi/codec"
 	"github.com/local/fanqieweb/internal/fqapi/pool"
 	"github.com/local/fanqieweb/internal/resilience"
 )
 
 const (
-	pureUA = "com.dragon.read/66732 (Linux; U; Android 10; zh_CN; Pixel 4 XL; Build/QD1A.190821.007;tt-ok/3.12.13.4-tiktok)"
-
-	pureFullURL  = "https://reading.snssdk.com/reading/reader/full/v/"
-	pureBatchURL = "https://api5-normal-sinfonlineb.fqnovel.com/reading/reader/batch_full/v"
-
-	privilegeVersionCode = "63932"
-	privilegeVersionName = "6.3.9.32"
-	privilegeID          = "7210376203117531962"
-	privilegeAmount      = 2592000
-
+	pureFullURL          = "https://reading.snssdk.com/reading/reader/full/v/"
+	pureBatchURL         = "https://api5-normal-sinfonlineb.fqnovel.com/reading/reader/batch_full/v"
 	sameDeviceRetryDelay = 300 * time.Millisecond
 )
 
-var privilegeAddURL = "https://api5-normal-sinfonlinea.fqnovel.com/reading/user/privilege/add/v"
-
 // withDeviceSession 获取不可变设备会话并执行请求；命中设备封禁或风控时自动轮换/重试。
-//
-// 关键修正：
-//   - 每次重试都携带当前会话的不可变 Device + ContentKey，彻底消除跨轮换旧密钥错配；
-//   - 当池子无备槽且返回 ActionRetrySame 时短暂退避后再试，确保能完整覆盖阈值判定与自动切换；
-//   - 上报失败时精确传递 failedDeviceID，避免并发请求误伤已经切换的新设备。
 func (c *Client) withDeviceSession(ctx context.Context, attempts int, fn func(sess *pool.Session) error) error {
 	if attempts < 1 {
 		attempts = 1
@@ -84,7 +69,6 @@ func (c *Client) withDeviceSession(ctx context.Context, attempts int, fn func(se
 			if sleepErr := resilience.SleepContext(ctx, sameDeviceRetryDelay); sleepErr != nil {
 				return sleepErr
 			}
-			// 重试前刷新密钥（失败已清空缓存密钥）
 			nextSess, aerr := p.Acquire(ctx)
 			if aerr != nil {
 				return fmt.Errorf("%w（重激活失败: %v）", err, aerr)
@@ -139,8 +123,7 @@ func (c *Client) fetchContentPureOnce(ctx context.Context, sess *pool.Session, b
 		return "", errors.New("设备或内容密钥未就绪")
 	}
 
-	// 1) 单章端点
-	raw, err := c.pureGet(ctx, pureContentURL(dev.DeviceID, itemID), dev.Cookie())
+	raw, err := c.pureGet(ctx, pureContentURL(dev.DeviceID, itemID))
 	if err == nil {
 		if enc := contentField(raw, ""); enc != "" {
 			if plain, derr := DecryptChapter(enc, sess.ContentKey); derr == nil && strings.TrimSpace(plain) != "" {
@@ -150,8 +133,7 @@ func (c *Client) fetchContentPureOnce(ctx context.Context, sess *pool.Session, b
 	}
 	firstErr := err
 
-	// 2) 批量端点（同一套参数作为单章端点兜底）
-	raw2, err2 := c.pureGet(ctx, pureBatchContentURL(dev.DeviceID, bookID, itemID), dev.Cookie())
+	raw2, err2 := c.pureGet(ctx, pureBatchContentURL(dev.DeviceID, bookID, itemID))
 	if err2 != nil {
 		if firstErr != nil {
 			return "", fmt.Errorf("单章: %w / 批量: %w", firstErr, err2)
@@ -170,16 +152,12 @@ func (c *Client) fetchContentPureOnce(ctx context.Context, sess *pool.Session, b
 }
 
 func pureContentURL(deviceID, itemID string) string {
-	q := url.Values{}
-	q.Set("aid", aid)
-	q.Set("app_name", appName)
-	q.Set("channel", "0")
-	q.Set("device_platform", devicePlatform)
-	q.Set("device_id", deviceID)
-	q.Set("device_type", "Honor10")
-	q.Set("item_id", itemID)
-	q.Set("os_version", "0")
-	q.Set("version_code", "66.9")
+	q := url.Values{
+		"aid": {aid}, "app_name": {appName}, "channel": {"0"},
+		"device_platform": {devicePlatform}, "device_id": {deviceID},
+		"device_type": {"Honor10"}, "item_id": {itemID},
+		"os_version": {"0"}, "version_code": {"66.9"},
+	}
 	return pureFullURL + "?" + q.Encode()
 }
 
@@ -187,36 +165,26 @@ func pureBatchContentURL(deviceID, bookID, itemIDs string) string {
 	if bookID == "" {
 		bookID = "0"
 	}
-	q := url.Values{}
-	q.Set("aid", aid)
-	q.Set("app_name", appName)
-	q.Set("channel", "0")
-	q.Set("device_platform", devicePlatform)
-	q.Set("device_id", deviceID)
-	q.Set("device_type", "Honor10")
-	q.Set("os_version", "0")
-	q.Set("version_code", "66.9")
-	q.Set("book_id", bookID)
-	q.Set("item_ids", itemIDs)
-	q.Set("novel_text_type", "1")
-	q.Set("req_type", "1")
+	q := url.Values{
+		"aid": {aid}, "app_name": {appName}, "channel": {"0"},
+		"device_platform": {devicePlatform}, "device_id": {deviceID},
+		"device_type": {"Honor10"}, "os_version": {"0"}, "version_code": {"66.9"},
+		"book_id": {bookID}, "item_ids": {itemIDs}, "novel_text_type": {"1"}, "req_type": {"1"},
+	}
 	return pureBatchURL + "?" + q.Encode()
 }
 
-func (c *Client) pureGet(ctx context.Context, target, cookie string) ([]byte, error) {
+func (c *Client) pureGet(ctx context.Context, target string) ([]byte, error) {
 	u, err := url.Parse(target)
 	if err != nil {
 		return nil, err
 	}
 	q, _ := url.ParseQuery(u.RawQuery)
-	sig := c.signForURL(ctx, target, q, cookie, nil)
+	sig := c.signForURL(ctx, target, q, "", nil)
 
 	hdr := map[string]string{
-		"User-Agent":      pureUA,
+		"User-Agent":      appReadUA,
 		"Accept-Encoding": "gzip",
-	}
-	if cookie != "" {
-		hdr["Cookie"] = cookie
 	}
 	for k, v := range sig {
 		hdr[k] = v
@@ -268,124 +236,64 @@ func (c *Client) keyForDevice(ctx context.Context, dev *Device) (string, error) 
 	return c.registerKeyLegacyFor(ctx, dev)
 }
 
+// registerKeyPureFor 对齐 tomato-supermarket：gzip 压缩 {"content":"..."} + x-gorgon 签名。
 func (c *Client) registerKeyPureFor(ctx context.Context, dev *Device) (string, error) {
 	if dev == nil || dev.DeviceID == "" {
 		return "", errors.New("设备未注册")
 	}
-	content, err := registerKeyContentPure(dev.DeviceID)
+	content, err := codec.RegisterKeyContentPure(dev.DeviceID)
 	if err != nil {
 		return "", err
 	}
-	payload := fmt.Sprintf(`{"content":%q,"keyver":1}`, content)
+	postJSON, err := json.Marshal(map[string]string{"content": content})
+	if err != nil {
+		return "", err
+	}
+	compressed, err := codec.GzipBytes(postJSON)
+	if err != nil {
+		return "", err
+	}
 
-	q := url.Values{}
-	q.Set("aid", aid)
-	q.Set("app_name", appName)
-	q.Set("channel", "0")
-	q.Set("device_id", dev.DeviceID)
-	q.Set("device_platform", devicePlatform)
-	q.Set("iid", dev.InstallID)
-	q.Set("os_version", "0")
-	q.Set("version_code", "6.1.5.32")
-	q.Set("version_name", "6.1.5.32")
+	q := url.Values{
+		"aid": {aid}, "app_name": {appName}, "channel": {"0"},
+		"device_id": {dev.DeviceID}, "device_platform": {devicePlatform},
+		"iid": {dev.InstallID}, "os_version": {"0"},
+		"version_code": {"6.1.5.32"}, "version_name": {"6.1.5.32"},
+	}
 
 	target := keyURL + "?" + q.Encode()
-	hdr := map[string]string{
-		"User-Agent":      "com.dragon.read",
-		"Accept-Encoding": "gzip",
-	}
-	for k, v := range c.signForURL(ctx, target, q, dev.Cookie(), []byte(payload)) {
-		hdr[k] = v
-	}
-
-	raw, status, err := c.doRaw(ctx, http.MethodPost, target, hdr, []byte(payload))
-	if err != nil {
-		return "", err
-	}
-	if len(raw) == 0 {
-		return "", &APIError{Status: status, Msg: "registerkey 空响应"}
-	}
-	var kr struct {
-		Data struct {
-			Key string `json:"key"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(raw, &kr); err != nil || kr.Data.Key == "" {
-		return "", &APIError{Status: status, Body: string(raw), Msg: "内容密钥申请失败"}
-	}
-	return decryptContentKey(kr.Data.Key)
-}
-
-// ActivatePremium 给指定设备挂 30 天阅读权益（可选步骤，失败可忽略）。
-func (c *Client) ActivatePremium(ctx context.Context, st *pool.DeviceState) (int64, error) {
-	if st == nil || st.DeviceID == "" {
-		return 0, fmt.Errorf("设备未注册")
-	}
-	model := st.Model
-	if model == "" {
-		model = "Pixel 4 XL"
-	}
-	q := url.Values{}
-	q.Set("aid", aid)
-	q.Set("app_name", appName)
-	q.Set("channel", "0")
-	q.Set("device_id", st.DeviceID)
-	q.Set("device_platform", devicePlatform)
-	q.Set("device_type", model)
-	q.Set("iid", st.InstallID)
-	q.Set("os_version", "0")
-	q.Set("version_code", privilegeVersionCode)
-	q.Set("version_name", privilegeVersionName)
-	q.Set("manifest_version_code", privilegeVersionCode)
-	q.Set("update_version_code", privilegeVersionCode)
-
-	payload := fmt.Sprintf(
-		`{"add_count_daily":0,"amount":%d,"privilege_id":%s,"from":8,"unique_key":"%d"}`,
-		privilegeAmount, privilegeID, time.Now().UnixMilli(),
-	)
-
-	target := privilegeAddURL + "?" + q.Encode()
-	hdr := map[string]string{
-		"User-Agent":      "com.dragon.read",
-		"Accept-Encoding": "gzip",
-		"Content-Type":    "application/json; charset=utf-8",
-	}
-	for k, v := range c.signForURL(ctx, target, q, "", []byte(payload)) {
-		hdr[k] = v
-	}
-
-	raw, status, err := c.doRaw(ctx, http.MethodPost, target, hdr, []byte(payload))
-	if err != nil {
-		return 0, err
-	}
-	if status >= 400 {
-		return 0, &APIError{Status: status, Body: string(raw), Msg: "权益接口返回错误"}
-	}
-	if len(raw) == 0 {
-		return 0, &APIError{Status: status, Msg: "权益接口返回空响应"}
-	}
-
-	var jr struct {
-		Code int `json:"code"`
-		Data struct {
-			ExpireTime   json.Number `json:"expire_time"`
-			VIPExpire    json.Number `json:"vip_expire_time"`
-			PrivilegeEnd json.Number `json:"privilege_end_time"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(raw, &jr); err != nil {
-		return 0, &APIError{Status: status, Body: string(raw), Msg: "权益响应解析失败"}
-	}
-	if jr.Code != 0 {
-		return 0, &APIError{Status: status, Body: string(raw), Msg: fmt.Sprintf("权益接口业务错误 code=%d", jr.Code)}
-	}
-	for _, n := range []json.Number{jr.Data.ExpireTime, jr.Data.VIPExpire, jr.Data.PrivilegeEnd} {
-		if v, err := strconv.ParseInt(n.String(), 10, 64); err == nil && v > 0 {
-			if v > 1e12 {
-				v /= 1000
-			}
-			return v, nil
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		hdr := map[string]string{
+			"User-Agent":       appReadUA,
+			"Content-Encoding": "gzip",
+			"Accept-Encoding":  "gzip",
 		}
+		for k, v := range c.signForURLWithGorgon(ctx, target, q, "", compressed) {
+			hdr[k] = v
+		}
+		raw, status, err := c.doRaw(ctx, http.MethodPost, target, hdr, compressed)
+		if err != nil {
+			lastErr = err
+			_ = resilience.SleepContext(ctx, 500*time.Millisecond)
+			continue
+		}
+		if len(raw) == 0 {
+			lastErr = &APIError{Status: status, Msg: "registerkey 空响应"}
+			_ = resilience.SleepContext(ctx, 500*time.Millisecond)
+			continue
+		}
+		var kr struct {
+			Data struct {
+				Key string `json:"key"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(raw, &kr); err != nil || kr.Data.Key == "" {
+			lastErr = &APIError{Status: status, Body: string(raw), Msg: "内容密钥申请失败"}
+			_ = resilience.SleepContext(ctx, 500*time.Millisecond)
+			continue
+		}
+		return codec.DecryptContentKey(kr.Data.Key)
 	}
-	return 0, nil
+	return "", lastErr
 }

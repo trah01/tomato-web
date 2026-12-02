@@ -1,12 +1,15 @@
 package fqapi
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/local/fanqieweb/internal/fqapi/codec"
 	"github.com/local/fanqieweb/internal/fqapi/pool"
 	"github.com/local/fanqieweb/internal/resilience"
 )
@@ -119,7 +123,7 @@ func TestBatchFullDecryptedUsesRotatedSessionKey(t *testing.T) {
 	key1Hex := "00112233445566778899AABBCCDDEEFF"
 	key2Hex := "FFEEDDCCBBAA99887766554433221100"
 	key2Bytes, _ := hex.DecodeString(key2Hex)
-	encWithKey2, err := aesCBCEncryptBase64([]byte("<p>换设备后的新密钥解密正文</p>"), key2Bytes, make([]byte, 16))
+	encWithKey2, err := codec.AESCBCEncryptBase64([]byte("<p>换设备后的新密钥解密正文</p>"), key2Bytes, make([]byte, 16))
 	if err != nil {
 		t.Fatalf("encrypt: %v", err)
 	}
@@ -281,5 +285,69 @@ func TestActivatePremiumRequestShape(t *testing.T) {
 	}
 	if !strings.Contains(gotBody, `"privilege_id":7210376203117531962`) {
 		t.Fatalf("body 缺少 privilege_id: %s", gotBody)
+	}
+}
+
+func TestDecryptChapterAutoGunzip(t *testing.T) {
+	keyHex := "00112233445566778899AABBCCDDEEFF"
+	key, _ := hex.DecodeString(keyHex)
+	gz, err := codec.GzipBytes([]byte("<p>压缩后的章节正文内容</p>"))
+	if err != nil {
+		t.Fatalf("GzipBytes: %v", err)
+	}
+	enc, err := codec.AESCBCEncryptBase64(gz, key, make([]byte, 16))
+	if err != nil {
+		t.Fatalf("encrypt: %v", err)
+	}
+	plain, err := DecryptChapter(enc, keyHex)
+	if err != nil {
+		t.Fatalf("DecryptChapter: %v", err)
+	}
+	if plain != "<p>压缩后的章节正文内容</p>" {
+		t.Fatalf("解压后正文不对: %q", plain)
+	}
+}
+
+func TestTTEncryptAndCMHandshake(t *testing.T) {
+	out, err := codec.TTEncrypt([]byte(`{"magic_tag":"ss_app_log"}`))
+	if err != nil {
+		t.Fatalf("TTEncrypt: %v", err)
+	}
+	if !bytes.HasPrefix(out, codec.TTMagic) || len(out) <= len(codec.TTMagic)+32 {
+		t.Fatalf("TTEncrypt 输出格式异常: len=%d", len(out))
+	}
+
+	cm, err := codec.NewCMHandshake()
+	if err != nil {
+		t.Fatalf("NewCMHandshake: %v", err)
+	}
+	p := codec.CMPrime()
+	serverPriv := big.NewInt(1234567890123456789)
+	serverPub := new(big.Int).Exp(big.NewInt(2), serverPriv, p)
+	clientPub := new(big.Int).SetBytes(cm.Pub)
+	shared := new(big.Int).Exp(clientPub, serverPriv, p).Bytes()
+
+	gzPlain, _ := codec.GzipBytes([]byte("DH 握手解密的正文内容"))
+	enc, err := codec.AESCBCEncryptBase64(gzPlain, shared[:32], make([]byte, 16))
+	if err != nil {
+		t.Fatalf("encrypt with DH shared key: %v", err)
+	}
+	got, err := cm.Decrypt(base64.StdEncoding.EncodeToString(serverPub.Bytes()), enc)
+	if err != nil || got != "DH 握手解密的正文内容" {
+		t.Fatalf("CM DH 解密失败: got=%q err=%v", got, err)
+	}
+}
+
+func TestAppAndSDKSearchParsing(t *testing.T) {
+	appRaw := []byte(`{"code":0,"search_tabs":[{"title":"书籍","tab_type":3,"data":[{"book_data":[{"book_id":"740123","book_name":"九二重工崛起，从隔壁小天仙开始","author":"测试作者","abstract":"简介文本","thumb_url":"https://img.example/1.jpg","pure_category_tags":"都市","word_number":"123456"}]}]}]}`)
+	appRes, err := parseAppSearchTabs(appRaw)
+	if err != nil || len(appRes) != 1 || appRes[0].BookID != "740123" || appRes[0].WordCount != 123456 {
+		t.Fatalf("App 搜索解析异常: res=%+v err=%v", appRes, err)
+	}
+
+	sdkRaw := []byte("{\"code\":0,\"data\":{\"ret_data\":[{\"book_id\":\"740456\",\"title\":\"九二重工\x07崛起\",\"author\":\"作者B\",\"abstract\":\"摘要\"}]}}")
+	sdkRes, err := parseFanqieSDKSearch(codec.StripControlChars(sdkRaw))
+	if err != nil || len(sdkRes) != 1 || sdkRes[0].BookID != "740456" || sdkRes[0].Title != "九二重工崛起" {
+		t.Fatalf("SDK 搜索解析异常: res=%+v err=%v", sdkRes, err)
 	}
 }

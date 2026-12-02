@@ -1,4 +1,4 @@
-// 首页独立的「站点设置」面板：访问密码、两步验证、番茄账号绑定方式。
+// 首页独立的「站点设置」面板：签名渠道、设备池、访问密码、两步验证、番茄账号绑定方式。
 // 这里只负责界面与交互，凭据校验和持久化都在服务端完成。
 (() => {
   const button = $("#btn-settings");
@@ -6,10 +6,28 @@
   const body = $("#home-settings-body");
 
   let settings = null;
+  let signStatus = null;
+  let poolStatus = null;
+  let signDraft = null;
   let pending2FA = null; // 已生成但还没确认的两步验证密钥
 
+  function postJSON(url, payload) {
+    return api(url, {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(payload || {})
+    });
+  }
+
   async function load() {
-    settings = await api("/api/settings", {cache: "no-store"});
+    const [s, st, pl] = await Promise.all([
+      api("/api/settings", {cache: "no-store"}),
+      api("/api/sign/status", {cache: "no-store"}).catch(() => null),
+      api("/api/device/pool", {cache: "no-store"}).catch(() => null)
+    ]);
+    settings = s;
+    signStatus = st;
+    poolStatus = pl;
     return settings;
   }
 
@@ -17,10 +35,9 @@
     return el("span", {class: "set-state", text: on ? onLabel : offLabel});
   }
 
-  function note(kind, notes) {
+  function appendNote(sec, kind, notes) {
     const item = notes[kind];
-    if (!item) return null;
-    return el("p", {class: "set-msg" + (item.error ? " err" : ""), text: item.text});
+    if (item) sec.append(el("p", {class: "set-msg" + (item.error ? " err" : ""), text: item.text}));
   }
 
   /* ---- 访问密码 ---- */
@@ -64,11 +81,7 @@
         password: password.value
       };
       try {
-        const result = await api("/api/settings/access", {
-          method: "POST",
-          headers: {"Content-Type": "application/json"},
-          body: JSON.stringify(payload)
-        });
+        const result = await postJSON("/api/settings/access", payload);
         settings = result.settings;
         pending2FA = null;
         render({access: {text: payload.enabled ? "已保存，下次访问需要先登录" : "已关闭访问密码"}});
@@ -78,8 +91,7 @@
     };
 
     sec.append(enableLabel, fields, row);
-    const tip = note("access", notes);
-    if (tip) sec.append(tip);
+    appendNote(sec, "access", notes);
     return sec;
   }
 
@@ -107,11 +119,7 @@
       off.onclick = async () => {
         off.disabled = true;
         try {
-          const result = await api("/api/settings/2fa/disable", {
-            method: "POST",
-            headers: {"Content-Type": "application/json"},
-            body: JSON.stringify({code: code.value.trim()})
-          });
+          const result = await postJSON("/api/settings/2fa/disable", {code: code.value.trim()});
           settings = result.settings;
           render({twofa: {text: "已关闭两步验证"}});
         } catch (error) {
@@ -120,8 +128,7 @@
         }
       };
       sec.append(el("div", {class: "set-field"}, [code]), el("div", {class: "set-row"}, [off]));
-      const tip = note("twofa", notes);
-      if (tip) sec.append(tip);
+      appendNote(sec, "twofa", notes);
       return sec;
     }
 
@@ -143,8 +150,7 @@
         }
       };
       sec.append(el("div", {class: "set-row"}, [start]));
-      const tip = note("twofa", notes);
-      if (tip) sec.append(tip);
+      appendNote(sec, "twofa", notes);
       return sec;
     }
 
@@ -164,11 +170,7 @@
     confirm.onclick = async () => {
       confirm.disabled = true;
       try {
-        const result = await api("/api/settings/2fa/enable", {
-          method: "POST",
-          headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({code: code.value.trim()})
-        });
+        const result = await postJSON("/api/settings/2fa/enable", {code: code.value.trim()});
         settings = result.settings;
         pending2FA = null;
         render({twofa: {text: "已开启两步验证，下次登录需要输入验证码"}});
@@ -179,8 +181,7 @@
     };
 
     sec.append(secretInput, uriInput, el("div", {class: "set-field"}, [code]), el("div", {class: "set-row"}, [confirm]));
-    const tip = note("twofa", notes);
-    if (tip) sec.append(tip);
+    appendNote(sec, "twofa", notes);
     return sec;
   }
 
@@ -208,11 +209,7 @@
       field.onchange = async () => {
         if (!field.checked) return;
         try {
-          const result = await api("/api/settings/fanqie", {
-            method: "POST",
-            headers: {"Content-Type": "application/json"},
-            body: JSON.stringify({mode: value})
-          });
+          const result = await postJSON("/api/settings/fanqie", {mode: value});
           settings = result.settings;
           render({fanqie: {text: value === "browser"
             ? "已切换为仅当前浏览器保存，请到首页右上角重新登录"
@@ -224,8 +221,152 @@
       sec.append(label);
     });
 
-    const tip = note("fanqie", notes);
-    if (tip) sec.append(tip);
+    appendNote(sec, "fanqie", notes);
+    return sec;
+  }
+
+  /* ---- 签名与取数渠道 ---- */
+
+  function signSection(notes) {
+    const saved = (settings && settings.sign) || {mode: "pure", serviceUrl: "", novelUrl: ""};
+    const cfg = signDraft || saved;
+    const modeLabels = {pure: "本地纯算", auto: "unidbg 优先", unidbg: "仅 unidbg"};
+    let badge = modeLabels[saved.mode] || "本地纯算";
+    if (saved.mode !== "pure" && signStatus) {
+      badge += signStatus.unidbg ? " · 已连接" : " · 熔断回退";
+    }
+
+    const sec = el("section", {class: "set-sec"});
+    sec.append(el("h3", {}, [
+      document.createTextNode("签名与取数渠道"),
+      el("span", {class: "set-state", text: badge})
+    ]));
+
+    let selectedMode = cfg.mode || "pure";
+    const serviceInput = el("input", {
+      type: "url",
+      placeholder: "远程签名地址，如 http://127.0.0.1:9999",
+      "aria-label": "远程签名服务地址"
+    });
+    serviceInput.value = cfg.serviceUrl || (signStatus && signStatus.serviceURL) || "";
+
+    const novelInput = el("input", {
+      type: "url",
+      placeholder: "正文服务地址（可选，留空复用签名地址）",
+      "aria-label": "正文服务地址"
+    });
+    novelInput.value = cfg.novelUrl || (signStatus && signStatus.novelURL) || "";
+
+    const fields = el("div", {class: "set-field"}, [serviceInput, novelInput]);
+    const syncRemoteFields = () => {
+      fields.hidden = selectedMode === "pure";
+    };
+
+    const modes = [
+      ["pure", "本地纯算", "内置签名与多通道保底，不依赖外部服务。"],
+      ["auto", "优先 unidbg 远程签名（推荐）", "优先走远程签名与正文服务，不可达或异常时自动熔断回退纯算。"],
+      ["unidbg", "仅使用 unidbg 远程签名", "严格走远程服务，不回退纯算，便于排查远程通道。"]
+    ];
+    modes.forEach(([value, title, desc]) => {
+      const radio = el("input", {type: "radio", name: "sign-mode", value});
+      radio.checked = selectedMode === value;
+      radio.onchange = () => {
+        if (!radio.checked) return;
+        selectedMode = value;
+        syncRemoteFields();
+      };
+      sec.append(el("label", {class: "set-radio"}, [
+        radio,
+        el("div", {}, [el("strong", {text: title}), el("em", {text: desc})])
+      ]));
+    });
+    syncRemoteFields();
+
+    const testBtn = el("button", {type: "button", text: "测试连接"});
+    const saveBtn = el("button", {type: "button", text: "保存并切换"});
+
+    const captureDraft = () => {
+      signDraft = {mode: selectedMode, serviceUrl: serviceInput.value.trim(), novelUrl: novelInput.value.trim()};
+      return signDraft;
+    };
+
+    testBtn.onclick = async () => {
+      const draft = captureDraft();
+      if (selectedMode === "pure") return render({sign: {text: "本地纯算无需外部连接"}});
+      testBtn.disabled = saveBtn.disabled = true;
+      try {
+        const res = await postJSON("/api/settings/sign", Object.assign({testOnly: true}, draft));
+        render({sign: res.reachable ? {text: "远程签名服务连接正常"} : {text: res.error || "远程服务不可达", error: true}});
+      } catch (error) {
+        render({sign: {text: error.message, error: true}});
+      }
+    };
+
+    saveBtn.onclick = async () => {
+      const draft = captureDraft();
+      testBtn.disabled = saveBtn.disabled = true;
+      try {
+        const res = await postJSON("/api/settings/sign", Object.assign({testOnly: false}, draft));
+        settings = res.settings;
+        signStatus = res.sign || signStatus;
+        signDraft = null;
+        let msg = "已切换为 " + (modeLabels[selectedMode] || selectedMode) + "，立即生效";
+        if (selectedMode !== "pure" && !res.reachable) {
+          msg = selectedMode === "auto"
+            ? "已保存配置，当前远程暂不可达（" + (res.warning || "连接失败") + "），已自动回退纯算并等待恢复"
+            : "已保存配置，但远程服务暂不可达：" + (res.warning || "连接失败");
+        }
+        render({sign: {text: msg, error: selectedMode === "unidbg" && !res.reachable}});
+      } catch (error) {
+        render({sign: {text: error.message, error: true}});
+      }
+    };
+
+    sec.append(fields, el("div", {class: "set-row"}, [testBtn, saveBtn]));
+    appendNote(sec, "sign", notes);
+    return sec;
+  }
+
+  /* ---- 设备池 ---- */
+
+  function poolSection(notes) {
+    const sec = el("section", {class: "set-sec"});
+    const p = poolStatus && poolStatus.enabled ? poolStatus.pool : null;
+    const badge = !p ? "未启用"
+      : (p.slots && p.slots.length ? `${p.healthy}/${p.size} 健康 · 槽 #${p.activeIndex}` : `待注册（容量 ${p.size}）`);
+    sec.append(el("h3", {}, [document.createTextNode("设备池"), el("span", {class: "set-state", text: badge})]));
+
+    if (!p) {
+      sec.append(el("p", {class: "set-desc", text: (poolStatus && poolStatus.detail) || "当前未启用设备池。"}));
+      return sec;
+    }
+    const rawId = p.activeDeviceId || "";
+    const id = rawId.length > 8 ? rawId.slice(0, 4) + "…" + rawId.slice(-4) : (rawId || "未就绪");
+    sec.append(el("p", {
+      class: "set-desc",
+      text: `当前活跃设备 ${id}。若旧设备频繁触发风控，可重置设备池并按新协议重新注册。`
+    }));
+
+    const rotateBtn = el("button", {type: "button", text: "轮换设备"});
+    rotateBtn.disabled = p.healthy < 2;
+    const resetBtn = el("button", {type: "button", text: "刷新重置设备池"});
+
+    const run = async (url, busyText, okText, btn) => {
+      rotateBtn.disabled = resetBtn.disabled = true;
+      btn.textContent = busyText;
+      try {
+        const res = await postJSON(url);
+        poolStatus = {enabled: true, pool: res.pool};
+        render({pool: {text: okText}});
+      } catch (error) {
+        render({pool: {text: error.message, error: true}});
+      }
+    };
+    rotateBtn.onclick = () => run("/api/device/pool/rotate", "轮换中…", "已切换到下一台健康设备，并清除限流退避", rotateBtn);
+    resetBtn.onclick = () => run("/api/device/pool/reset", "重置中…", "设备池已重置，新设备已按新协议就绪（其余槽位后台补齐）", resetBtn);
+
+    sec.append(el("div", {class: "set-row"}, [rotateBtn, resetBtn]));
+    appendNote(sec, "pool", notes);
     return sec;
   }
 
@@ -235,12 +376,15 @@
 
   function render(nextNotes) {
     notes = nextNotes || {};
-    body.replaceChildren(accessSection(notes), twofaSection(notes), fanqieSection(notes));
+    body.replaceChildren(
+      signSection(notes), poolSection(notes), accessSection(notes), twofaSection(notes), fanqieSection(notes)
+    );
   }
 
   async function open() {
     body.replaceChildren(el("p", {role: "status", text: "加载中…"}));
     pending2FA = null;
+    signDraft = null;
     if (!dialog.open) dialog.showModal();
     try {
       await load();
@@ -251,5 +395,5 @@
   }
 
   button.onclick = open;
-  dialog.addEventListener("close", () => { pending2FA = null; });
+  dialog.addEventListener("close", () => { pending2FA = null; signDraft = null; });
 })();
