@@ -60,6 +60,29 @@ go run ./cmd/server -addr :8080
 ./start.sh --stop     # 停止
 ```
 
+### 方式四：桌面版（Windows / macOS，基于 Wails）
+
+如果不想配置 Docker 或命令行，可以直接从 [GitHub Releases](https://github.com/trah01/tomato-web/releases) 下载对应平台的桌面版压缩包，解压后双击即可使用：
+
+| 平台 | 架构 | 发布包 |
+| --- | --- | --- |
+| Windows | x64 (`amd64`) | `tomato-reader-<版本>-windows-amd64.zip` |
+| Windows | ARM64 (`arm64`) | `tomato-reader-<版本>-windows-arm64.zip` |
+| macOS | Intel x64 (`amd64`) | `tomato-reader-<版本>-darwin-amd64.zip` |
+| macOS | Apple Silicon (`arm64`) | `tomato-reader-<版本>-darwin-arm64.zip` |
+
+说明：
+- 桌面版通过 Wails 原生窗口内嵌本地回环服务并反向代理接入前端页面，同时内置默认字体映射表，无需额外依赖即可直接阅读。
+- 默认使用本地纯算签名，如需连接独立部署的 `unidbg` 签名服务，可在应用顶栏右上角「应用设置 → 签名与取数渠道」里填入地址。
+- 桌面版设置、设备池和账号会话保存在系统应用配置目录（macOS 为 `~/Library/Application Support/TomatoReader`，Windows 为 `%AppData%\TomatoReader`）。
+- 可在顶栏「应用设置 → 关于与更新」检查 GitHub Releases 新版本；macOS 将应用放入「应用程序」文件夹后支持应用内下载校验、自动替换并重启更新。
+- 推送 `v*` 标签（如 `v1.0.0`）会自动触发 `.github/workflows/release-desktop.yml` 构建全部 4 个平台并发布到 Releases；如需本地手动打包，可在安装 [Wails CLI](https://wails.io/) 后执行：
+
+  ```bash
+  cd desktop
+  wails build -clean -s -skipbindings -trimpath -m
+  ```
+
 ---
 
 ## 打开之后怎么用

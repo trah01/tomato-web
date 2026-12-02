@@ -1,0 +1,208 @@
+name: Build and Release Desktop
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "自定义构建版本号（留空则使用提交哈希；仅推送 v* 标签时自动发布 Release）"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-desktop-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Run Core Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Run unit tests
+        run: go test -v ./...
+
+      - name: Verify web server build
+        run: go build -o /dev/null ./cmd/server
+
+  build:
+    name: Build ${{ matrix.target.label }}
+    needs: test
+    runs-on: ${{ matrix.target.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - label: Windows x64
+            os: windows
+            arch: amd64
+            runner: windows-latest
+            platform: windows/amd64
+          - label: Windows ARM64
+            os: windows
+            arch: arm64
+            runner: windows-latest
+            platform: windows/arm64
+          - label: macOS Intel (x64)
+            os: darwin
+            arch: amd64
+            runner: macos-latest
+            platform: darwin/amd64
+          - label: macOS Apple Silicon (ARM64)
+            os: darwin
+            arch: arm64
+            runner: macos-latest
+            platform: darwin/arm64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: desktop/go.mod
+          cache: true
+          cache-dependency-path: desktop/go.sum
+
+      - name: Resolve version metadata
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            VERSION="${INPUT_VERSION}"
+          else
+            VERSION="v0.0.0-${GITHUB_SHA::7}"
+          fi
+
+          RAW="${VERSION#v}"
+          RAW="${RAW#V}"
+          NUMERIC="${RAW%%-*}"
+          NUMERIC="${NUMERIC%%+*}"
+          if [[ ! "${NUMERIC}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            NUMERIC="0.0.0"
+          fi
+
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "numeric=${NUMERIC}" >> "${GITHUB_OUTPUT}"
+
+      - name: Sync version into wails.json
+        shell: bash
+        env:
+          NUMERIC_VERSION: ${{ steps.meta.outputs.numeric }}
+        run: |
+          set -euo pipefail
+          jq --arg v "${NUMERIC_VERSION}" '.info.productVersion = $v' desktop/wails.json > desktop/wails.json.tmp
+          mv desktop/wails.json.tmp desktop/wails.json
+
+      - name: Run desktop unit tests
+        working-directory: desktop
+        shell: bash
+        run: go test -v ./...
+
+      - name: Install Wails CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          WAILS_VERSION="$(awk '/github\.com\/wailsapp\/wails\/v2 / { print $2; exit }' desktop/go.mod | tr -d '\r')"
+          go install "github.com/wailsapp/wails/v2/cmd/wails@${WAILS_VERSION}"
+          echo "$(go env GOPATH | tr -d '\r')/bin" >> "${GITHUB_PATH}"
+
+      - name: Build Wails desktop app
+        working-directory: desktop
+        shell: bash
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          wails build -clean -s -skipbindings -trimpath -m \
+            -platform "${{ matrix.target.platform }}" \
+            -ldflags "-X github.com/local/fanqieweb/internal/appupdate.Version=${APP_VERSION}"
+
+      - name: Package macOS release archive
+        if: matrix.target.os == 'darwin'
+        shell: bash
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+          TARGET_ARCH: ${{ matrix.target.arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          APP_PATH="$(find desktop/build/bin -maxdepth 1 -type d -name '*.app' | head -n 1)"
+          if [[ -z "${APP_PATH}" ]]; then
+            echo "未找到 macOS .app 构建产物" >&2
+            exit 1
+          fi
+          ditto -c -k --sequesterRsrc --keepParent "${APP_PATH}" "dist/tomato-reader-${APP_VERSION}-darwin-${TARGET_ARCH}.zip"
+
+      - name: Package Windows release archive
+        if: matrix.target.os == 'windows'
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+          TARGET_ARCH: ${{ matrix.target.arch }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $exe = Get-ChildItem -Path desktop/build/bin -Filter *.exe | Select-Object -First 1
+          if (-not $exe) {
+            throw "未找到 Windows .exe 构建产物"
+          }
+          $archive = "dist/tomato-reader-$($env:APP_VERSION)-windows-$($env:TARGET_ARCH).zip"
+          Compress-Archive -Path $exe.FullName -DestinationPath $archive -Force
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tomato-reader-${{ matrix.target.os }}-${{ matrix.target.arch }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum tomato-reader-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

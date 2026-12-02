@@ -34,6 +34,11 @@ func (d *Decoder) Load(path string) error {
 	if err != nil {
 		return err
 	}
+	return d.LoadBytes(raw)
+}
+
+// LoadBytes 从内存中的 JSON 字节加载映射表。
+func (d *Decoder) LoadBytes(raw []byte) error {
 	tbl, err := parseMapFile(raw)
 	if err != nil {
 		return err

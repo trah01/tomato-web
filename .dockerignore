@@ -10,8 +10,9 @@ tmp
 
 tools
 
-# 独立构建的签名服务与本地编排文件（不进 Go 镜像上下文）
+# 独立构建的签名服务、桌面端与本地编排文件（不进 Go 镜像上下文）
 signer-java
+desktop
 compose.yaml
 
 # Maven 构建产物（镜像内重新构建）

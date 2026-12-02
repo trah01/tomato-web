@@ -20,6 +20,10 @@ __pycache__/
 # 编译产物
 /fanqieweb
 /server
+/desktop/build/bin/
+/desktop/build/darwin/iconfile.icns
+/desktop/build/windows/icon.ico
+/desktop/*.syso
 
 # 会话/工具文件（非项目资产）
 /AGENTS.md

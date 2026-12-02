@@ -12,14 +12,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/local/fanqieweb/internal/font"
-	"github.com/local/fanqieweb/internal/fqapi"
-	"github.com/local/fanqieweb/internal/fqapi/account"
 	"github.com/local/fanqieweb/internal/fqapi/pool"
-	"github.com/local/fanqieweb/internal/fqapi/prefetch"
-	"github.com/local/fanqieweb/internal/fqapi/signer"
-	"github.com/local/fanqieweb/internal/fqapi/web"
-	"github.com/local/fanqieweb/internal/sitesettings"
+	"github.com/local/fanqieweb/internal/webapp"
 )
 
 func main() {
@@ -47,145 +41,39 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// 1) 先加载站点设置（含持久化的签名渠道配置）
-	settings := sitesettings.New(*settingsFile)
-	if err := settings.Load(); err != nil {
-		logger.Fatalf("站点设置加载失败: %v", err)
-	}
-	view := settings.View()
-	logger.Printf("站点设置: 访问密码 %s，两步验证 %s，番茄账号绑定 %s",
-		enabledText(view.Access.Enabled), enabledText(view.TwoFA.Enabled), view.Fanqie.Mode)
-
-	// 2) 初始化客户端与设备池
-	api := fqapi.New(fqapi.Options{Timeout: *timeout, Signer: signer.NewPureSigner()})
-	defer api.Close()
-
-	var devPool *pool.DevicePool
-	if *devicePool != "" {
-		effectivePoolSize := *poolSize
-		if savedSize := settings.PoolSize(); savedSize > 0 {
-			effectivePoolSize = savedSize
-		}
-		strategy := pool.ParseStrategy(*poolStrategy)
-		devPool = api.NewDevicePool(*devicePool, effectivePoolSize, strategy, logger.Printf)
-		if err := devPool.Load(); err != nil {
-			logger.Printf("设备池读取失败（将重新注册）: %v", err)
-		}
-		if err := devPool.AdoptDeviceFile(*deviceFile); err != nil {
-			logger.Printf("旧设备身份迁移失败: %v", err)
-		}
-		api.UsePool(devPool)
-	} else if *deviceFile != "" {
-		if st, err := pool.LoadDeviceFile(*deviceFile); err != nil {
-			logger.Printf("设备身份读取失败（将重新注册）: %v", err)
-		} else if st != nil {
-			api.LoadDevice(st)
-			logger.Printf("已复用设备身份: %s", st.DeviceID)
-		}
+	defaultBookID := *bookID
+	if defaultBookID == "" {
+		defaultBookID = os.Getenv("FQ_BOOK_ID")
 	}
 
-	// 3) 字体映射表与预取缓存
-	dec := font.New()
-	loaded, err := loadFontMap(dec, *fontPath)
-	switch {
-	case err == nil:
-		logger.Printf("字体映射表已加载: %s (%d 条)", loaded, dec.Size())
-	case *fontPath != "":
-		logger.Fatalf("字体映射表加载失败: %v", err)
-	default:
-		logger.Printf("未找到字体映射表，PUA 字符将原样输出（可后续通过 /api/font/reload 加载）")
-	}
-
-	defaultBookID := firstNonEmpty(*bookID, os.Getenv("FQ_BOOK_ID"))
-	if defaultBookID != "" {
-		logger.Printf("默认书籍: %s", defaultBookID)
-	}
-
-	pf := prefetch.New(api, dec, prefetch.Options{
-		Window:     *pfWindow,
-		Workers:    *pfWorkers,
-		Delay:      time.Duration(*pfDelayMs) * time.Millisecond,
-		Batch:      *pfBatch,
-		MaxEntries: 300,
-		Logger:     logger.Printf,
+	app, err := webapp.New(ctx, webapp.Config{
+		BookID:         defaultBookID,
+		FontPath:       *fontPath,
+		Timeout:        *timeout,
+		AccountFile:    *accountFile,
+		SettingsFile:   *settingsFile,
+		PrefetchWindow: *pfWindow,
+		PrefetchWorker: *pfWorkers,
+		PrefetchDelay:  time.Duration(*pfDelayMs) * time.Millisecond,
+		PrefetchBatch:  *pfBatch,
+		DeviceFile:     *deviceFile,
+		DevicePool:     *devicePool,
+		PoolSize:       *poolSize,
+		PoolStrategy:   *poolStrategy,
+		SignService:    *signService,
+		NovelService:   *novelService,
+		Logger:         logger,
 	})
-	defer pf.Close()
-	windowLabel := "只取当前章"
-	if *pfWindow > 0 {
-		windowLabel = "前后 " + strconv.Itoa(*pfWindow) + " 章"
+	if err != nil {
+		logger.Fatalf("初始化失败: %v", err)
 	}
-	logger.Printf("正文缓存已启用：%s，%d 并发，%dms 间隔，批量 %d 章/请求", windowLabel, *pfWorkers, *pfDelayMs, *pfBatch)
+	defer app.Close()
 
-	srv := &server{
-		rootCtx:    ctx,
-		api:        api,
-		prefetch:   pf,
-		web:        web.NewSession(time.Duration(*timeout) * time.Second),
-		dec:        dec,
-		bookID:     defaultBookID,
-		logger:     logger,
-		loginGuard: newLoginGuard(),
-		deviceFile: *deviceFile,
-		pool:       devPool,
-		settings:   settings,
-		fanqie:     account.NewManager(account.New(*accountFile), settings),
-	}
-
-	// 4) 应用签名渠道配置：优先使用站点设置里已保存的配置，其次回退命令行/环境变量。
-	signCfg := settings.SignConfig()
-	if signCfg.Mode == sitesettings.SignModePure && signCfg.ServiceURL == "" && *signService != "" {
-		signCfg = sitesettings.Sign{
-			Mode:       sitesettings.SignModeAuto,
-			ServiceURL: *signService,
-			NovelURL:   *novelService,
-		}
-	}
-	reachable, healthErr := srv.applySignConfig(ctx, signCfg)
-	switch signCfg.Mode {
-	case sitesettings.SignModeAuto, sitesettings.SignModeUnidbg:
-		if reachable {
-			logger.Printf("签名渠道已启用: %s（%s）", signCfg.Mode, signCfg.ServiceURL)
-		} else {
-			logger.Printf("签名渠道 %s 暂未就绪（%v），冷却后将自动探测恢复", signCfg.Mode, healthErr)
-		}
-	default:
-		logger.Printf("签名渠道: pure（本地纯算）")
-	}
-
-	if devPool != nil {
-		go func() {
-			initCtx, initCancel := context.WithTimeout(ctx, 90*time.Second)
-			defer initCancel()
-			if err := devPool.Ensure(initCtx); err != nil {
-				logger.Printf("设备池初始化失败（首个请求会再试）: %v", err)
-			} else {
-				logger.Printf("设备池就绪：%s", devPool.Summary())
-				srv.syncActiveDeviceToNovel()
-			}
-			devPool.StartBackground(ctx)
-		}()
-	}
-
-	if srv.fanqie.Server() != nil {
-		loadCtx, loadCancel := context.WithTimeout(ctx, 15*time.Second)
-		if u := srv.fanqie.Server().Load(loadCtx); u != nil {
-			logger.Printf("已恢复番茄账号: %s", u.Name)
-		}
-		loadCancel()
-	}
-
-	if err := srv.web.Warmup(ctx); err != nil {
-		logger.Printf("网页会话预热失败: %v", err)
-	} else {
-		logger.Print("网页会话预热完成")
-	}
-
-	mux := http.NewServeMux()
-	srv.routes(mux)
+	app.StartBackground(ctx, false)
 
 	httpSrv := &http.Server{
 		Addr:              *addr,
-		Handler:           withCORS(logReq(srv.requireAccess(mux), logger)),
+		Handler:           app.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -201,4 +89,20 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(shutdownCtx)
+}
+
+func envOrInt(key string, def int) int {
+	if v := os.Getenv(key); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return def
+}
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
 }
