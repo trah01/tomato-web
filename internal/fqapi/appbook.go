@@ -18,13 +18,14 @@ const (
 	appReadUA         = "com.dragon.read"
 	fanqieSDKSearchUA = "com.ss.android.article.news/13400"
 	appSearchPath     = "/reading/bookapi/search/tab/v"
-	fanqieSDKSearch   = "https://api.fanqiesdk.com/api/novel/channel/homepage/search/search/v1/"
 	appBookDetailPath = "/reading/bookapi/detail/v"
 	appDirectoryPath  = "/reading/bookapi/directory/all_items/v"
 )
 
-func appDeviceQuery() url.Values {
-	return url.Values{
+var fanqieSDKSearch = "https://api.fanqiesdk.com/api/novel/channel/homepage/search/search/v1/"
+
+func appDeviceQuery(extra map[string]string) url.Values {
+	q := url.Values{
 		"ac": {"wifi"}, "channel": {cnChannel}, "aid": {aid}, "app_name": {appName},
 		"version_code": {cnVersionCode}, "version_name": {cnVersionName},
 		"device_platform": {devicePlatform}, "os": {"android"}, "ssmix": {"a"},
@@ -35,6 +36,10 @@ func appDeviceQuery() url.Values {
 		"is_android_pad_screen": {"0"}, "host_abi": {"arm64-v8a"}, "dragon_device_type": {"phone"},
 		"rom_version": {"FRD-AL10+8.0.0.556(C00)"}, "compliance_status": {"0"},
 	}
+	for k, v := range extra {
+		q.Set(k, v)
+	}
+	return q
 }
 
 func (c *Client) appGetWithSession(ctx context.Context, sess *pool.Session, path string, q url.Values) ([]byte, error) {
@@ -72,24 +77,14 @@ func (c *Client) appGetWithSession(ctx context.Context, sess *pool.Session, path
 func (c *Client) AppSearch(ctx context.Context, keyword string) ([]web.SearchResult, error) {
 	var results []web.SearchResult
 	err := c.withDeviceSession(ctx, 3, func(sess *pool.Session) error {
-		q := appDeviceQuery()
-		q.Set("bookshelf_search_plan", "4")
-		q.Set("offset", "0")
-		q.Set("user_is_login", "1")
-		q.Set("bookstore_tab", "2")
-		q.Set("passback", "0")
-		q.Set("query", keyword)
-		q.Set("count", "0")
-		q.Set("search_source", "1")
-		q.Set("clicked_content", "search_history")
-		q.Set("use_lynx", "false")
-		q.Set("use_correct", "true")
-		q.Set("tab_type", "1")
-		q.Set("tab_name", "store")
-		q.Set("pad_column_cover", "0")
-		q.Set("is_first_enter_search", "false")
-		q.Set("gender", "2")
-
+		q := appDeviceQuery(map[string]string{
+			"bookshelf_search_plan": "4", "offset": "0", "user_is_login": "1",
+			"bookstore_tab": "2", "passback": "0", "query": keyword, "count": "0",
+			"search_source": "1", "clicked_content": "search_history",
+			"use_lynx": "false", "use_correct": "true", "tab_type": "1",
+			"tab_name": "store", "pad_column_cover": "0",
+			"is_first_enter_search": "false", "gender": "2",
+		})
 		raw, err := c.appGetWithSession(ctx, sess, appSearchPath, q)
 		if err != nil {
 			return err
@@ -101,39 +96,51 @@ func (c *Client) AppSearch(ctx context.Context, keyword string) ([]web.SearchRes
 		results = parsed
 		return nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	return results, nil
+	return results, err
 }
 
-// FanqieSDKSearch 通过 api.fanqiesdk.com（aid=13）执行签名搜索，作为 App 书城搜索的保底。
+// FanqieSDKSearch 通过 api.fanqiesdk.com 搜索，优先使用番茄主站 aid=1967（含完整书库与曾用名索引），
+// 失败或无结果时回退头条小说频道 aid=13。
 func (c *Client) FanqieSDKSearch(ctx context.Context, keyword string) ([]web.SearchResult, error) {
 	openudid := codec.RandHex(16)
 	if d := c.Device(); d != nil {
 		openudid = d.openUDID()
 	}
-	q := url.Values{
+	res, err := c.fetchSDKSearch(ctx, url.Values{
+		"q": {keyword}, "offset": {"0"}, "aid": {aid}, "app_name": {appName},
+		"version_code": {cnVersionCode}, "version_name": {cnVersionName},
+		"channel": {cnChannel}, "device_platform": {devicePlatform},
+		"language": {"zh"}, "openudid": {openudid},
+	}, appReadUA)
+	if err == nil && len(res) > 0 {
+		return res, nil
+	}
+	res13, err13 := c.fetchSDKSearch(ctx, url.Values{
 		"q": {keyword}, "offset": {"0"}, "enterfrom_aid": {""}, "enter_from": {"inner_search"},
 		"app_name": {"news_article"}, "version_name": {"7.0.8"}, "app_version": {"7.0.8"},
 		"channel": {"tt_huawei2019_yz"}, "version_code": {"708"}, "device_platform": {"android"},
 		"parent_enterfrom": {"novel_list"}, "novel_host": {""}, "aid": {"13"},
-		"scm_version": {"1.0.0.4112"}, "device_type": {"25053RT47C"}, "device_brand": {"Redmi"},
-		"language": {"zh"}, "os_api": {"35"}, "os_version": {"15"}, "openudid": {openudid},
-		"update_version_code": {"70899"}, "plugin": {"0"}, "tma_jssdk_version": {"1.10.0.0"},
-		"rom_version": {"miui__os2.0.209.0.volcnxm"},
+		"language": {"zh"}, "openudid": {openudid},
+	}, fanqieSDKSearchUA)
+	if err13 == nil && len(res13) > 0 {
+		return res13, nil
 	}
+	if err != nil {
+		return nil, err
+	}
+	return res13, err13
+}
 
+func (c *Client) fetchSDKSearch(ctx context.Context, q url.Values, ua string) ([]web.SearchResult, error) {
 	target := fanqieSDKSearch + "?" + q.Encode()
 	hdr := map[string]string{
-		"User-Agent":      fanqieSDKSearchUA,
+		"User-Agent":      ua,
 		"Accept":          "application/json, text/plain, */*",
 		"Accept-Encoding": "gzip",
 	}
 	for k, v := range c.signForURL(ctx, target, q, "", nil) {
 		hdr[k] = v
 	}
-
 	raw, status, err := c.doRaw(ctx, http.MethodGet, target, hdr, nil)
 	if err != nil {
 		return nil, err
@@ -207,23 +214,30 @@ func parseFanqieSDKSearch(raw []byte) ([]web.SearchResult, error) {
 		return nil, &APIError{Body: string(raw), Msg: fmt.Sprintf("SDK 搜索返回 code=%d", env.Code)}
 	}
 	seen := make(map[string]bool)
-	out := make([]web.SearchResult, 0, len(env.Data.RetData))
+	textOnly := make([]web.SearchResult, 0, len(env.Data.RetData))
+	all := make([]web.SearchResult, 0, len(env.Data.RetData))
 	for _, b := range env.Data.RetData {
 		id := strings.TrimSpace(string(b.BookID))
 		if id == "" || seen[id] {
 			continue
 		}
 		seen[id] = true
-		out = append(out, b.toSearchResult())
+		item := b.toSearchResult()
+		all = append(all, item)
+		if !b.isNonText() {
+			textOnly = append(textOnly, item)
+		}
 	}
-	return out, nil
+	if len(textOnly) > 0 {
+		return textOnly, nil
+	}
+	return all, nil
 }
 
 // AppBookMeta 通过 App 详情接口取书名与作者（带设备轮询与异常切换）。
 func (c *Client) AppBookMeta(ctx context.Context, bookID string) (title, author string, err error) {
 	err = c.withDeviceSession(ctx, 3, func(sess *pool.Session) error {
-		q := appDeviceQuery()
-		q.Set("book_id", bookID)
+		q := appDeviceQuery(map[string]string{"book_id": bookID})
 		raw, err := c.appGetWithSession(ctx, sess, appBookDetailPath, q)
 		if err != nil {
 			return err
@@ -249,16 +263,11 @@ func (c *Client) AppBookMeta(ctx context.Context, bookID string) (title, author 
 func (c *Client) AppBookDirectory(ctx context.Context, bookID string) (*web.Book, error) {
 	book := &web.Book{BookID: bookID}
 	err := c.withDeviceSession(ctx, 3, func(sess *pool.Session) error {
-		q := appDeviceQuery()
-		q.Set("book_type", "0")
-		q.Set("item_data_list_md5", "")
-		q.Set("catalog_data_md5", "")
-		q.Set("book_id", bookID)
-		q.Set("book_info_md5", "")
-		q.Set("need_version", "true")
-		q.Set("need_book_info", "1")
-		q.Set("tab_type", "0")
-
+		q := appDeviceQuery(map[string]string{
+			"book_type": "0", "item_data_list_md5": "", "catalog_data_md5": "",
+			"book_id": bookID, "book_info_md5": "", "need_version": "true",
+			"need_book_info": "1", "tab_type": "0",
+		})
 		raw, err := c.appGetWithSession(ctx, sess, appDirectoryPath, q)
 		if err != nil {
 			return err
@@ -376,7 +385,17 @@ type appSearchBook struct {
 	WordCount        codec.FlexInt    `json:"word_count"`
 	ReadCount        codec.FlexInt    `json:"read_count"`
 	CreationStatus   codec.FlexInt    `json:"creation_status"`
+	Genre            codec.FlexString `json:"genre"`
 	LastChapterTitle codec.FlexString `json:"last_chapter_title"`
+}
+
+// isNonText 识别听书(4)、漫画(2)、话题(3)、漫剧/短剧(>=100)等非文字作品。
+func (b appSearchBook) isNonText() bool {
+	g := strings.TrimSpace(string(b.Genre))
+	if g == "" || g == "0" || g == "1" || g == "6" {
+		return false
+	}
+	return g == "2" || g == "3" || g == "4" || len(g) >= 3
 }
 
 func (b appSearchBook) toSearchResult() web.SearchResult {

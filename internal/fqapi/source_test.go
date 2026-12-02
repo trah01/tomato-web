@@ -367,3 +367,33 @@ func TestAppAndSDKSearchParsing(t *testing.T) {
 		t.Fatalf("网页搜索解析异常: res=%+v err=%v", webRes, err)
 	}
 }
+
+func TestFanqieSDKSearchUsesMainAppAIDAndFiltersNonText(t *testing.T) {
+	var seenAIDs []string
+	oldURL := fanqieSDKSearch
+	defer func() { fanqieSDKSearch = oldURL }()
+	fanqieSDKSearch = "http://sdk.test/api/novel/channel/homepage/search/search/v1/"
+
+	client := New(Options{Timeout: 5})
+	client.http = &http.Client{Transport: handlerTransport{h: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAIDs = append(seenAIDs, r.URL.Query().Get("aid"))
+		_, _ = w.Write([]byte(`{"code":0,"data":{"ret_data":[` +
+			`{"book_id":"7685271683908783129","title":"重生92：隔壁天仙成了小尾巴","author":"麻飞升仙","genre":"0","category":"都市脑洞"},` +
+			`{"book_id":"7281195245084691518","title":"有声版","author":"番茄畅听","genre":"4","category":"悬疑脑洞"},` +
+			`{"book_id":"7639692776371653657","title":"漫剧版","author":"圆桌动漫","genre":"905"},` +
+			`{"book_id":"7432317873114057790","title":"#话题","author":"路人","genre":"3"},` +
+			`{"book_id":"7301873838831176731","title":"活着","author":"余华","genre":"6","category":"文学经典"}` +
+			`]}}`))
+	})}}
+
+	res, err := client.FanqieSDKSearch(context.Background(), "九二重工崛起，从隔壁小天仙开始")
+	if err != nil {
+		t.Fatalf("FanqieSDKSearch: %v", err)
+	}
+	if len(seenAIDs) != 1 || seenAIDs[0] != "1967" {
+		t.Fatalf("应优先使用番茄主站 aid=1967，实际=%v", seenAIDs)
+	}
+	if len(res) != 2 || res[0].BookID != "7685271683908783129" || res[1].BookID != "7301873838831176731" {
+		t.Fatalf("应保留网文(genre=0)与出版书(genre=6)并过滤听书/漫剧/话题，实际=%+v", res)
+	}
+}

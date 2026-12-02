@@ -199,20 +199,20 @@ func (s *server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 
-	// 五级保底：App 书城搜索 → 番茄 SDK 搜索(aid=13) → 网页会话搜索 → 网页匿名搜索 → 首页缓存书目检索
+	// 五级保底：番茄主站 SDK 搜索(aid=1967，不消耗设备池) → App 书城搜索 → 网页会话搜索 → 网页匿名搜索 → 首页缓存书目检索
 	var (
 		results []web.SearchResult
 		err     error
 		source  string
 	)
-	if res, e := s.api.AppSearch(ctx, q); e == nil && len(res) > 0 {
-		results, source = res, "app"
+	if res, e := s.api.FanqieSDKSearch(ctx, q); e == nil && len(res) > 0 {
+		results, source = res, "sdk"
 	} else {
 		err = e
 	}
 	if len(results) == 0 {
-		if res, e := s.api.FanqieSDKSearch(ctx, q); e == nil && len(res) > 0 {
-			results, err, source = res, nil, "sdk"
+		if res, e := s.api.AppSearch(ctx, q); e == nil && len(res) > 0 {
+			results, err, source = res, nil, "app"
 		}
 	}
 	if len(results) == 0 {
