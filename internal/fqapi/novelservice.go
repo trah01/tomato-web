@@ -3,42 +3,58 @@ package fqapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/local/fanqieweb/internal/resilience"
 )
+
+// ErrCircuitOpen 表示某条通道当前处于熔断状态，调用方应直接切换到下一保底通道。
+var ErrCircuitOpen = errors.New("通道已熔断，跳过")
 
 // NovelService 是本机 unidbg 签名/正文服务（signer-java）的客户端。
 //
-// 之所以单独做成一个正文通道：签名服务内部已经完成
-//
-//	设备注册 → 内容密钥申请 → 七件套签名 → 拉取 → AES 解密 → 去混淆
-//
-// 直接返回可读文本，且 typeofDevice 与密钥都在侧车进程里，不受本进程设备池影响。
-// 纯算通道命中风控时，这条通道是最直接的替代。
-//
-// 相关端点：
-//
-//	GET  /api/fqnovel/chapter/{bookId}/{chapterId}
-//	GET  /api/fq-signature/health
-//	POST /api/device
+// 内置熔断器：服务不可达或连续异常时立即熔断，让 ChapterSource 0ms 切回纯算保底，
+// 冷却结束后自动半开探测恢复。
 type NovelService struct {
 	BaseURL string
 	Client  *http.Client
+	breaker *resilience.CircuitBreaker
 }
 
-// NewNovelService 创建正文服务客户端。timeout <= 0 时用 90 秒（单章上游可能较慢）。
+// NewNovelService 创建带熔断保护的正文服务客户端。
 func NewNovelService(baseURL string, timeout time.Duration) *NovelService {
 	if timeout <= 0 {
-		timeout = 90 * time.Second
+		timeout = 45 * time.Second
 	}
 	return &NovelService{
 		BaseURL: strings.TrimRight(baseURL, "/"),
 		Client:  &http.Client{Timeout: timeout},
+		breaker: resilience.NewCircuitBreaker(resilience.BreakerConfig{
+			Name:             "novel-service",
+			FailureThreshold: 2,
+			Cooldown:         30 * time.Second,
+			MaxCooldown:      5 * time.Minute,
+		}),
 	}
+}
+
+// Breaker 返回内部熔断器。
+func (n *NovelService) Breaker() *resilience.CircuitBreaker {
+	return n.breaker
+}
+
+// Available 报告正文服务当前是否未熔断。
+func (n *NovelService) Available() bool {
+	if n == nil || n.breaker == nil {
+		return false
+	}
+	return !n.breaker.IsOpen()
 }
 
 // ChapterResult 是一章的取数结果。
@@ -63,9 +79,6 @@ type chapterEnvelope struct {
 	} `json:"data"`
 }
 
-// normalizeParagraphs 把单换行分隔的行统一成空行分隔的段落。
-//
-// 服务返回的 txtContent 每段之间是单个 \n；前端与 TXT 都按 \n\n 切段。
 func normalizeParagraphs(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "\n")
@@ -80,8 +93,12 @@ func normalizeParagraphs(s string) string {
 	return strings.Join(out, "\n\n")
 }
 
-// FetchChapter 取单章正文（已解密、已去混淆）。
+// FetchChapter 取单章正文（已解密、已去混淆），受熔断器保护。
 func (n *NovelService) FetchChapter(ctx context.Context, bookID, chapterID string) (*ChapterResult, error) {
+	if n.breaker != nil && !n.breaker.Allow() {
+		return nil, fmt.Errorf("正文服务%w", ErrCircuitOpen)
+	}
+
 	u := fmt.Sprintf("%s/api/fqnovel/chapter/%s/%s",
 		n.BaseURL, url.PathEscape(bookID), url.PathEscape(chapterID))
 
@@ -91,21 +108,36 @@ func (n *NovelService) FetchChapter(ctx context.Context, bookID, chapterID strin
 	}
 	resp, err := n.Client.Do(req)
 	if err != nil {
+		if n.breaker != nil && ctx.Err() == nil {
+			n.breaker.RecordFailure(err.Error())
+		}
 		return nil, fmt.Errorf("正文服务不可达: %w", err)
 	}
 	defer resp.Body.Close()
 
 	raw, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode >= 400 {
-		return nil, &APIError{Status: resp.StatusCode, Body: string(raw), Msg: "正文服务返回错误"}
+		apiErr := &APIError{Status: resp.StatusCode, Body: string(raw), Msg: "正文服务返回错误"}
+		if n.breaker != nil && resp.StatusCode >= 500 {
+			n.breaker.RecordFailure(apiErr.Error())
+		}
+		return nil, apiErr
 	}
 
 	var env chapterEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
-		return nil, &APIError{Status: resp.StatusCode, Body: string(raw), Msg: "正文服务响应非 JSON"}
+		apiErr := &APIError{Status: resp.StatusCode, Body: string(raw), Msg: "正文服务响应非 JSON"}
+		if n.breaker != nil {
+			n.breaker.RecordFailure(apiErr.Error())
+		}
+		return nil, apiErr
 	}
 	if env.Code != 0 {
-		return nil, &APIError{Status: resp.StatusCode, Body: string(raw), Msg: "正文服务业务错误: " + env.Message}
+		apiErr := &APIError{Status: resp.StatusCode, Body: string(raw), Msg: "正文服务业务错误: " + env.Message}
+		if n.breaker != nil {
+			n.breaker.RecordFailure(apiErr.Error())
+		}
+		return nil, apiErr
 	}
 
 	content := env.Data.TxtContent
@@ -118,9 +150,20 @@ func (n *NovelService) FetchChapter(ctx context.Context, bookID, chapterID strin
 		return nil, &APIError{Status: resp.StatusCode, Body: string(raw), Msg: "正文为空"}
 	}
 
+	if n.breaker != nil {
+		n.breaker.RecordSuccess()
+	}
+	chID := env.Data.ChapterID
+	if chID == "" {
+		chID = chapterID
+	}
+	bID := env.Data.BookID
+	if bID == "" {
+		bID = bookID
+	}
 	return &ChapterResult{
-		ChapterID: firstNonEmptyStr(env.Data.ChapterID, chapterID),
-		BookID:    firstNonEmptyStr(env.Data.BookID, bookID),
+		ChapterID: chID,
+		BookID:    bID,
 		Title:     env.Data.Title,
 		Content:   content,
 		WordCount: env.Data.WordCount,
@@ -128,9 +171,6 @@ func (n *NovelService) FetchChapter(ctx context.Context, bookID, chapterID strin
 }
 
 // SignerDevice 是推送给签名服务的设备信息。
-//
-// 签名服务自己持有一份设备身份；设备被限流后，可以把这里注册的新设备推过去，
-// 让它的 device_id 与内容密钥一起切换。
 type SignerDevice struct {
 	DeviceID    string `json:"deviceId"`
 	InstallID   string `json:"installId"`
@@ -165,7 +205,7 @@ func (n *NovelService) UpdateDevice(ctx context.Context, dev SignerDevice) error
 	return nil
 }
 
-// Health 检查服务是否在线。
+// Health 检查服务是否在线，并同步刷新熔断状态。
 func (n *NovelService) Health(ctx context.Context) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, n.BaseURL+"/api/fq-signature/health", nil)
 	if err != nil {
@@ -178,6 +218,9 @@ func (n *NovelService) Health(ctx context.Context) error {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("正文服务健康检查失败: HTTP %d", resp.StatusCode)
+	}
+	if n.breaker != nil {
+		n.breaker.RecordSuccess()
 	}
 	return nil
 }

@@ -1,0 +1,241 @@
+package prefetch
+
+import (
+	"context"
+	"time"
+
+	"github.com/local/fanqieweb/internal/fqapi"
+	"github.com/local/fanqieweb/internal/fqapi/web"
+	"github.com/local/fanqieweb/internal/resilience"
+)
+
+func (c *Cache) enqueue(j job) {
+	select {
+	case c.queue <- j:
+	default:
+		// 队列满时释放所有章节的 inFlight 与等待者，避免调用方永久挂起。
+		c.release(j.chs)
+	}
+}
+
+func (c *Cache) worker() {
+	defer c.wg.Done()
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case j := <-c.queue:
+			c.process(j)
+		}
+	}
+}
+
+func (c *Cache) process(j job) {
+	todo := make([]web.ChapterMeta, 0, len(j.chs))
+	alreadyReady := make([]web.ChapterMeta, 0)
+
+	c.mu.RLock()
+	for _, ch := range j.chs {
+		if e, ok := c.cache[ch.ItemID]; ok && e.Ready {
+			alreadyReady = append(alreadyReady, ch)
+			continue
+		}
+		todo = append(todo, ch)
+	}
+	c.mu.RUnlock()
+
+	// 修正旧版 release(todo) 遗漏已就绪章节导致 inFlight 泄漏的 bug。
+	if len(alreadyReady) > 0 {
+		c.release(alreadyReady)
+	}
+	if len(todo) == 0 {
+		return
+	}
+
+	if c.Paused() {
+		for _, ch := range todo {
+			c.markFailed(ch.ItemID, "番茄风控冷却中，稍后重试")
+		}
+		return
+	}
+
+	if len(todo) > 1 {
+		ids := make([]string, 0, len(todo))
+		for _, ch := range todo {
+			ids = append(ids, ch.ItemID)
+		}
+		if !c.waitTurn() {
+			c.release(todo)
+			return
+		}
+		ctx, cancel := context.WithTimeout(c.ctx, 90*time.Second)
+		got, batchSource, err := c.fetcher.FetchBatch(ctx, j.bookID, ids)
+		cancel()
+
+		if err != nil {
+			if fqapi.IsRateLimited(err) {
+				c.coolDown()
+			} else {
+				c.logger("✗ 批量取章失败（%d 章）: %v", len(todo), err)
+			}
+		}
+		pending := make([]web.ChapterMeta, 0, len(todo))
+		for _, ch := range todo {
+			if text, ok := got[ch.ItemID]; ok {
+				c.finish(j.bookID, ch, text, batchSource, nil)
+			} else {
+				pending = append(pending, ch)
+			}
+		}
+		todo = pending
+	}
+
+	for _, ch := range todo {
+		if c.ctx.Err() != nil {
+			c.release([]web.ChapterMeta{ch})
+			continue
+		}
+		if c.Paused() {
+			c.markFailed(ch.ItemID, "番茄风控冷却中，稍后重试")
+			continue
+		}
+		c.fetchSingle(j.bookID, ch)
+	}
+}
+
+func (c *Cache) fetchSingle(bookID string, ch web.ChapterMeta) {
+	if !c.waitTurn() {
+		c.release([]web.ChapterMeta{ch})
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.ctx, 90*time.Second)
+	defer cancel()
+
+	content, source, err := c.fetcher.Fetch(ctx, bookID, ch.ItemID)
+	c.finish(bookID, ch, content, source, err)
+}
+
+func (c *Cache) finish(bookID string, ch web.ChapterMeta, content, source string, err error) {
+	if err != nil && fqapi.IsRateLimited(err) {
+		c.coolDown()
+	}
+	if err == nil {
+		content = fqapi.StripTitlePrefix(ch.Title, content)
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	entry := &Entry{
+		BookID: bookID,
+		ItemID: ch.ItemID,
+		Title:  ch.Title,
+		Index:  ch.Index,
+		Source: source,
+	}
+	if err != nil {
+		entry.Err = err.Error()
+		entry.FailedAt = c.now()
+		c.logger("✗ 取章失败 %s: %v", ch.Title, err)
+	} else {
+		entry.Content = content
+		entry.Ready = true
+		entry.WordCount = len([]rune(content))
+		// 任意一章成功后重置渐进风控退避档位。
+		c.rateBackoff.Reset()
+		c.logger("✓ 取章完成 %s (%s, %d 字)", ch.Title, source, entry.WordCount)
+	}
+	c.cache[ch.ItemID] = entry
+	c.clearInFlightLocked(ch.ItemID)
+	c.touchLocked(ch.ItemID)
+	c.evictLocked()
+}
+
+func (c *Cache) release(chs []web.ChapterMeta) {
+	c.mu.Lock()
+	for _, ch := range chs {
+		c.clearInFlightLocked(ch.ItemID)
+	}
+	c.mu.Unlock()
+}
+
+func (c *Cache) markFailed(itemID, reason string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry := c.cache[itemID]
+	if entry == nil {
+		entry = &Entry{ItemID: itemID}
+		c.cache[itemID] = entry
+	}
+	entry.Err = reason
+	entry.FailedAt = c.now()
+	c.clearInFlightLocked(itemID)
+	c.touchLocked(itemID)
+	c.evictLocked()
+}
+
+func (c *Cache) markInFlightLocked(itemID string) {
+	c.inFlight[itemID] = true
+	if _, ok := c.waiters[itemID]; !ok {
+		c.waiters[itemID] = make(chan struct{})
+	}
+}
+
+func (c *Cache) clearInFlightLocked(itemID string) {
+	delete(c.inFlight, itemID)
+	if ch, ok := c.waiters[itemID]; ok {
+		close(ch)
+		delete(c.waiters, itemID)
+	}
+}
+
+func (c *Cache) waitTurn() bool {
+	c.mu.RLock()
+	last := c.lastFetch
+	c.mu.RUnlock()
+
+	if !last.IsZero() {
+		if wait := c.delay - c.now().Sub(last); wait > 0 {
+			if err := resilience.SleepContext(c.ctx, wait); err != nil {
+				return false
+			}
+		}
+	}
+	c.mu.Lock()
+	c.lastFetch = c.now()
+	c.mu.Unlock()
+	return true
+}
+
+// coolDown 按指数退避进入冷却（30s → 1m → 2m → 4m → 8m → 10m），避免首次抖动即锁死 10 分钟。
+func (c *Cache) coolDown() {
+	c.mu.Lock()
+	dur := c.rateBackoff.Next()
+	until := c.now().Add(dur)
+	if until.After(c.cooldownUntil) {
+		c.cooldownUntil = until
+	}
+	c.mu.Unlock()
+	c.logger("⚠ 番茄签名命中风控，取章暂停 %s", dur)
+}
+
+func (c *Cache) touchLocked(key string) {
+	for i, k := range c.order {
+		if k == key {
+			c.order = append(c.order[:i], c.order[i+1:]...)
+			break
+		}
+	}
+	c.order = append([]string{key}, c.order...)
+}
+
+// evictLocked 淘汰超出上限的最久未用条目（同时回收已过期失败项，防止内存泄漏）。
+func (c *Cache) evictLocked() {
+	for len(c.order) > c.maxEntries {
+		oldest := c.order[len(c.order)-1]
+		c.order = c.order[:len(c.order)-1]
+		if !c.inFlight[oldest] {
+			delete(c.cache, oldest)
+		}
+	}
+}

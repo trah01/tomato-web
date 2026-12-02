@@ -1,0 +1,146 @@
+package prefetch
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/local/fanqieweb/internal/fqapi"
+	"github.com/local/fanqieweb/internal/fqapi/web"
+)
+
+type stubFetcher struct {
+	fetchFn func(ctx context.Context, bookID, itemID string) (string, string, error)
+	batchFn func(ctx context.Context, bookID string, itemIDs []string) (map[string]string, string, error)
+}
+
+func (s *stubFetcher) Fetch(ctx context.Context, bookID, itemID string) (string, string, error) {
+	return s.fetchFn(ctx, bookID, itemID)
+}
+
+func (s *stubFetcher) FetchBatch(ctx context.Context, bookID string, itemIDs []string) (map[string]string, string, error) {
+	if s.batchFn != nil {
+		return s.batchFn(ctx, bookID, itemIDs)
+	}
+	return nil, "", errors.New("no batch")
+}
+
+func TestWaitForEventDrivenInstantWakeup(t *testing.T) {
+	f := &stubFetcher{
+		fetchFn: func(ctx context.Context, bookID, itemID string) (string, string, error) {
+			time.Sleep(15 * time.Millisecond)
+			return "章节正文内容", fqapi.SourcePureSign, nil
+		},
+	}
+	c := newWithFetcher(f, Options{Delay: time.Millisecond})
+	defer c.Close()
+
+	_, ready := c.Request("b1", web.ChapterMeta{ItemID: "c1", Title: "第一章"})
+	if ready {
+		t.Fatal("首次请求不应直接命中缓存")
+	}
+
+	// 多个并发等待者应同时被事件通道唤醒，远快于旧版 150ms 轮询周期。
+	start := time.Now()
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			e, err := c.WaitFor(context.Background(), "c1", 2*time.Second)
+			if err != nil || e == nil || e.Content != "章节正文内容" {
+				t.Errorf("WaitFor 异常: e=%+v err=%v", e, err)
+			}
+		}()
+	}
+	wg.Wait()
+	if elapsed := time.Since(start); elapsed > 120*time.Millisecond {
+		t.Fatalf("事件驱动唤醒过慢: %s", elapsed)
+	}
+}
+
+func TestAdaptiveRateLimitBackoffAndReset(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	var mu sync.Mutex
+	nowFn := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	failMode := true
+	f := &stubFetcher{
+		fetchFn: func(ctx context.Context, bookID, itemID string) (string, string, error) {
+			mu.Lock()
+			fail := failMode
+			mu.Unlock()
+			if fail {
+				return "", "", &fqapi.SourceError{Reasons: []string{"风控限流"}, RateLimited: true}
+			}
+			return "恢复后的正文", fqapi.SourcePureSign, nil
+		},
+	}
+
+	c := newWithFetcher(f, Options{Delay: time.Millisecond, Now: nowFn})
+	defer c.Close()
+
+	// 第一次触发风控：进入 30s 冷却（而不是旧版直接锁死 10 分钟）。
+	c.Request("b1", web.ChapterMeta{ItemID: "c1"})
+	if _, err := c.WaitFor(context.Background(), "c1", time.Second); err == nil {
+		t.Fatal("风控应返回错误")
+	}
+	st := c.Status()
+	if cd := st["cooldownSeconds"].(int64); cd != 30 {
+		t.Fatalf("首次冷却 = %ds, 期望 30s", cd)
+	}
+
+	// 推进 31s 冷却结束，再次命中风控应升级为 60s。
+	advance(31 * time.Second)
+	c.Request("b1", web.ChapterMeta{ItemID: "c2"})
+	if _, err := c.WaitFor(context.Background(), "c2", time.Second); err == nil {
+		t.Fatal("第二次风控应返回错误")
+	}
+	if cd := c.Status()["cooldownSeconds"].(int64); cd != 60 {
+		t.Fatalf("第二次冷却 = %ds, 期望 60s", cd)
+	}
+
+	// 手动重置冷却并恢复正常取数，退避档位归零。
+	c.ResetRateLimit()
+	mu.Lock()
+	failMode = false
+	mu.Unlock()
+
+	c.Request("b1", web.ChapterMeta{ItemID: "c3"})
+	e, err := c.WaitFor(context.Background(), "c3", time.Second)
+	if err != nil || e.Content != "恢复后的正文" {
+		t.Fatalf("恢复后应正常取数: e=%+v err=%v", e, err)
+	}
+	if step := c.Status()["backoffStep"].(int); step != 0 {
+		t.Fatalf("成功后退避档位应归零, 实际 %d", step)
+	}
+}
+
+func TestEvictRemovesFailedEntriesToo(t *testing.T) {
+	f := &stubFetcher{
+		fetchFn: func(ctx context.Context, bookID, itemID string) (string, string, error) {
+			return "", "", errors.New("普通错误")
+		},
+	}
+	c := newWithFetcher(f, Options{Delay: time.Millisecond, MaxEntries: 2})
+	defer c.Close()
+
+	for _, id := range []string{"c1", "c2", "c3"} {
+		c.Request("b1", web.ChapterMeta{ItemID: id})
+		_, _ = c.WaitFor(context.Background(), id, time.Second)
+	}
+	if total := c.Status()["total"].(int); total > 2 {
+		t.Fatalf("失败条目未按上限淘汰，存在内存泄漏: total=%d", total)
+	}
+}

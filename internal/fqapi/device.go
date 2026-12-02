@@ -1,16 +1,75 @@
 package fqapi
 
 import (
+	"context"
 	"crypto/md5"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
+	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/local/fanqieweb/internal/fqapi/pool"
+	"github.com/local/fanqieweb/internal/fqapi/signer"
 )
 
-// randomDevice 生成一台随机 Android 设备信息。
+// Device 保存运行期设备注册结果。
+type Device struct {
+	DeviceID   string `json:"device_id"`
+	InstallID  string `json:"install_id"`
+	CDID       string `json:"cdid"`
+	Brand      string `json:"brand"`
+	Model      string `json:"model"`
+	OSVersion  string `json:"os_version"`
+	DPI        string `json:"dpi"`
+	Resolution string `json:"resolution"`
+
+	spec *deviceSpec
+}
+
+// Cookie 拼装 install_id cookie。
+func (d *Device) Cookie() string {
+	return "store-region=cn-zj; store-region-src=did; install_id=" + d.InstallID
+}
+
+func stateFromDevice(d *Device) *pool.DeviceState {
+	if d == nil {
+		return nil
+	}
+	return &pool.DeviceState{
+		DeviceID:   d.DeviceID,
+		InstallID:  d.InstallID,
+		CDID:       d.CDID,
+		Brand:      d.Brand,
+		Model:      d.Model,
+		OSVersion:  d.OSVersion,
+		DPI:        d.DPI,
+		Resolution: d.Resolution,
+	}
+}
+
+func deviceFromState(st *pool.DeviceState) *Device {
+	if st == nil || st.DeviceID == "" {
+		return nil
+	}
+	return &Device{
+		DeviceID:   st.DeviceID,
+		InstallID:  st.InstallID,
+		CDID:       st.CDID,
+		Brand:      st.Brand,
+		Model:      st.Model,
+		OSVersion:  st.OSVersion,
+		DPI:        st.DPI,
+		Resolution: st.Resolution,
+	}
+}
+
 type deviceSpec struct {
 	DeviceID    string
 	InstallID   string
@@ -63,7 +122,6 @@ var resolutions = []struct{ res, dpi, density string }{
 	{"1920*1080", "480", "xxhdpi"},
 }
 
-// randomDevice 生成随机设备，未注册的 device_id/install_id 为随机数字串。
 func randomDevice() *Device {
 	b := brands[randInt(len(brands))]
 	model := b.models[randInt(len(b.models))]
@@ -110,7 +168,6 @@ func randomDevice() *Device {
 	}
 }
 
-// header 构造 device_register 的 header 段。
 func (d *Device) header(genTime int64) map[string]any {
 	s := d.spec
 	if s == nil {
@@ -174,8 +231,6 @@ func (d *Device) header(genTime int64) map[string]any {
 	}
 }
 
-// ---- 随机工具 ----
-
 func randInt(n int) int {
 	if n <= 0 {
 		return 0
@@ -232,4 +287,104 @@ func randIPv6() string {
 		parts[i] = fmt.Sprintf("%04X", randInt(65536))
 	}
 	return strings.Join(parts, ":")
+}
+
+type registerResp struct {
+	DeviceID  json.Number `json:"device_id"`
+	InstallID json.Number `json:"install_id"`
+}
+
+func (c *Client) registerDevice(ctx context.Context, dev *Device) error {
+	if dev == nil {
+		return errors.New("设备信息为空")
+	}
+	now := time.Now().UnixMilli()
+	body, err := json.Marshal(map[string]any{
+		"magic_tag": "ss_app_log",
+		"header":    dev.header(now),
+		"_gen_time": now,
+	})
+	if err != nil {
+		return err
+	}
+
+	q := url.Values{}
+	q.Set("aid", aid)
+	q.Set("version_code", versionCode)
+	q.Set("channel", "googleplay")
+	q.Set("package", "com.dragon.read.oversea.gp")
+	q.Set("_rticket", strconv.FormatInt(now, 10))
+	q.Set("use_store_region_cookie", "1")
+	q.Set("okhttp_version", "4.2.137.76-fanqie")
+
+	target := registerURL + "?" + q.Encode()
+	hdr := map[string]string{
+		"User-Agent":                userAgentApp,
+		"Accept":                    "application/json",
+		"Content-Type":              "application/json",
+		"log-encode-type":           "gzip",
+		"x-ss-req-ticket":           strconv.FormatInt(now, 10),
+		"x-ss-stub":                 strings.ToUpper(signer.MD5Hex(string(body))),
+		"x-vc-bdturing-sdk-version": "3.7.2.cn",
+		"Cookie":                    dev.Cookie(),
+	}
+	for k, v := range c.signForURL(ctx, target, q, dev.Cookie(), body) {
+		hdr[k] = v
+	}
+
+	raw, status, err := c.doRaw(ctx, http.MethodPost, target, hdr, body)
+	if err != nil {
+		return err
+	}
+	var rr registerResp
+	if err := json.Unmarshal(raw, &rr); err != nil {
+		return &APIError{Status: status, Body: string(raw), Msg: "设备注册响应不是合法 JSON"}
+	}
+	if rr.DeviceID.String() == "" {
+		return &APIError{Status: status, Body: string(raw), Msg: "设备注册未返回 device_id"}
+	}
+	dev.DeviceID = rr.DeviceID.String()
+	dev.InstallID = rr.InstallID.String()
+	return nil
+}
+
+func (c *Client) registerKeyLegacyFor(ctx context.Context, dev *Device) (string, error) {
+	if dev == nil || dev.DeviceID == "" {
+		return "", errors.New("设备未注册")
+	}
+	content, err := registerKeyContentLegacy(dev.DeviceID)
+	if err != nil {
+		return "", err
+	}
+	payload := fmt.Sprintf(`{"content":%q,"keyver":1}`, content)
+
+	q := url.Values{}
+	q.Set("aid", aid)
+	q.Set("device_id", dev.DeviceID)
+	q.Set("iid", dev.InstallID)
+
+	target := keyURL + "?" + q.Encode()
+	hdr := map[string]string{
+		"User-Agent":      userAgentApp,
+		"Content-Type":    "application/x-www-form-urlencoded",
+		"x-ss-req-ticket": strconv.FormatInt(time.Now().UnixMilli(), 10),
+		"x-ss-stub":       strings.ToUpper(signer.MD5Hex(payload)),
+	}
+	for k, v := range c.signForURL(ctx, target, q, dev.Cookie(), []byte(payload)) {
+		hdr[k] = v
+	}
+
+	raw, status, err := c.doRaw(ctx, http.MethodPost, target, hdr, []byte(payload))
+	if err != nil {
+		return "", err
+	}
+	var kr struct {
+		Data struct {
+			Key string `json:"key"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &kr); err != nil || kr.Data.Key == "" {
+		return "", &APIError{Status: status, Body: string(raw), Msg: "内容密钥申请失败"}
+	}
+	return decryptContentKey(kr.Data.Key)
 }

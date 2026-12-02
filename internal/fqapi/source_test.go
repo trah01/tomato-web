@@ -1,0 +1,285 @@
+package fqapi
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/local/fanqieweb/internal/fqapi/pool"
+	"github.com/local/fanqieweb/internal/resilience"
+)
+
+type handlerTransport struct{ h http.Handler }
+
+func (t handlerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	rec := httptest.NewRecorder()
+	t.h.ServeHTTP(rec, req)
+	return rec.Result(), nil
+}
+
+func newTestNovelService(chapters map[string]string, statusOverride *atomic.Int32, hits *atomic.Int32) *NovelService {
+	ns := NewNovelService("http://novel.test", 3*time.Second)
+	ns.Client = &http.Client{
+		Timeout: 3 * time.Second,
+		Transport: handlerTransport{h: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if hits != nil {
+				hits.Add(1)
+			}
+			switch {
+			case strings.HasPrefix(r.URL.Path, "/api/fqnovel/chapter/"):
+				if statusOverride != nil && statusOverride.Load() >= 400 {
+					http.Error(w, "sidecar error", int(statusOverride.Load()))
+					return
+				}
+				parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/fqnovel/chapter/"), "/")
+				id := parts[1]
+				text, ok := chapters[id]
+				if !ok {
+					_ = json.NewEncoder(w).Encode(map[string]any{"code": -1, "message": "获取章节失败（可能触发风控）"})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code":    0,
+					"message": "success",
+					"data": map[string]any{
+						"chapterId":  id,
+						"bookId":     parts[0],
+						"title":      "第一章",
+						"txtContent": text,
+					},
+				})
+			case r.URL.Path == "/api/fq-signature/health":
+				_, _ = w.Write([]byte(`{"status":"UP"}`))
+			case r.URL.Path == "/api/device":
+				var dev SignerDevice
+				_ = json.NewDecoder(r.Body).Decode(&dev)
+				if dev.DeviceID == "" {
+					http.Error(w, "deviceId required", http.StatusBadRequest)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+			default:
+				http.NotFound(w, r)
+			}
+		})},
+	}
+	return ns
+}
+
+func TestNovelServiceFetchAndCircuitShortCircuit(t *testing.T) {
+	var status atomic.Int32
+	var hits atomic.Int32
+	status.Store(http.StatusBadGateway)
+
+	now := time.Unix(1700000000, 0)
+	ns := newTestNovelService(map[string]string{"c1": "正文一", "c2": "正文二"}, &status, &hits)
+	ns.breaker = resilience.NewCircuitBreaker(resilience.BreakerConfig{
+		Name:             "novel-service",
+		FailureThreshold: 1,
+		Cooldown:         30 * time.Second,
+		Now:              func() time.Time { return now },
+	})
+
+	cs := NewChapterSource(nil, nil)
+	cs.SetNovel(ns)
+
+	// 批量请求 3 章，首章 502 后立即熔断并短路剩余章节，总共只请求 1 次而非 3 次。
+	_, _, err := cs.FetchBatch(context.Background(), "b1", []string{"c1", "c2", "c3"})
+	if err == nil {
+		t.Fatal("侧车 502 且无本地保底时应报错")
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("侧车 502 应短路剩余章节，实际请求 %d 次，期望 1", hits.Load())
+	}
+	if IsRateLimited(err) {
+		t.Fatalf("侧车 502 不应误判为番茄风控限流: %v", err)
+	}
+
+	// 冷却后服务恢复，半开探测成功自动切回。
+	status.Store(http.StatusOK)
+	now = now.Add(30 * time.Second)
+	text, source, err := cs.Fetch(context.Background(), "b1", "c1")
+	if err != nil || source != SourceNovelService || text != "正文一" {
+		t.Fatalf("恢复后应命中正文服务: text=%q source=%q err=%v", text, source, err)
+	}
+}
+
+func TestBatchFullDecryptedUsesRotatedSessionKey(t *testing.T) {
+	key1Hex := "00112233445566778899AABBCCDDEEFF"
+	key2Hex := "FFEEDDCCBBAA99887766554433221100"
+	key2Bytes, _ := hex.DecodeString(key2Hex)
+	encWithKey2, err := aesCBCEncryptBase64([]byte("<p>换设备后的新密钥解密正文</p>"), key2Bytes, make([]byte, 16))
+	if err != nil {
+		t.Fatalf("encrypt: %v", err)
+	}
+
+	client := New(Options{Timeout: 2})
+	client.http.Transport = handlerTransport{h: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 设备 1001 命中 403，切换到设备 1002 后返回用 key2 加密的密文。
+		if r.URL.Query().Get("device_id") == "0000000000001001" {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": 0,
+			"data": map[string]any{
+				"item1": map[string]any{"content": encWithKey2},
+			},
+		})
+	})}
+
+	var seq atomic.Int32
+	p := pool.New(pool.Options{
+		Path:     filepath.Join(t.TempDir(), "pool.json"),
+		Size:     2,
+		Strategy: pool.StrategySticky,
+		Provision: func(ctx context.Context) (*pool.PoolSlot, error) {
+			n := seq.Add(1)
+			return &pool.PoolSlot{
+				Device: &pool.DeviceState{
+					DeviceID:  fmt.Sprintf("%016d", 1000+int(n)),
+					InstallID: fmt.Sprintf("%016d", 2000+int(n)),
+					Model:     "Pixel 4 XL",
+				},
+				Health:       pool.SlotHealthy,
+				RegisteredAt: time.Now().UnixMilli(),
+			}, nil
+		},
+		Activate: func(ctx context.Context, st *pool.DeviceState) (string, error) {
+			if st.DeviceID == "0000000000001001" {
+				return key1Hex, nil
+			}
+			return key2Hex, nil
+		},
+	})
+	ctx := context.Background()
+	if err := p.Ensure(ctx); err != nil {
+		t.Fatalf("Ensure: %v", err)
+	}
+	// 1) 单槽首次 403 不会直接放弃，而是自动退避重试一次。
+	client.UsePool(p)
+	var attempts int
+	err = client.withDeviceSession(ctx, 3, func(sess *pool.Session) error {
+		attempts++
+		if attempts == 1 {
+			return &APIError{Status: http.StatusForbidden, Msg: "forbidden"}
+		}
+		return nil
+	})
+	if err != nil || attempts != 2 {
+		t.Fatalf("首次 403 后重试应成功: attempts=%d err=%v", attempts, err)
+	}
+
+	// 2) 验证 BatchFullDecrypted 在换设备后用新设备的 key2 解密成功（修复旧版旧密钥错配 bug）。
+	rawPool, _ := json.Marshal(pool.PoolState{
+		ActiveIndex: 0,
+		Slots: []*pool.PoolSlot{
+			{Index: 0, Device: &pool.DeviceState{DeviceID: "0000000000001001", InstallID: "1"}, Health: pool.SlotHealthy},
+			{Index: 1, Device: &pool.DeviceState{DeviceID: "0000000000001002", InstallID: "2"}, Health: pool.SlotHealthy},
+		},
+	})
+	pDualFile := filepath.Join(t.TempDir(), "dual.json")
+	if err := os.WriteFile(pDualFile, rawPool, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pDual := pool.New(pool.Options{
+		Path:     pDualFile,
+		Size:     2,
+		Strategy: pool.StrategySticky,
+		Activate: func(ctx context.Context, st *pool.DeviceState) (string, error) {
+			if st.DeviceID == "0000000000001001" {
+				return key1Hex, nil
+			}
+			return key2Hex, nil
+		},
+	})
+	if err := pDual.Load(); err != nil {
+		t.Fatal(err)
+	}
+	client.UsePool(pDual)
+
+	got, err := client.BatchFullDecrypted(ctx, []string{"item1"}, "book1")
+	if err != nil {
+		t.Fatalf("BatchFullDecrypted 切换后应解密成功: %v", err)
+	}
+	if !strings.Contains(got["item1"], "新密钥解密正文") {
+		t.Fatalf("解密正文不对: %q", got["item1"])
+	}
+}
+
+func TestClassifyErrorMatrix(t *testing.T) {
+	cases := []struct {
+		err     error
+		want    ErrorKind
+		rotate  bool
+		limited bool
+	}{
+		{&APIError{Status: http.StatusForbidden, Msg: "x"}, ErrKindDeviceBlocked, true, true},
+		{&APIError{Status: http.StatusOK, Body: "", Msg: "网关返回空响应"}, ErrKindDeviceBlocked, true, true},
+		{&APIError{Status: http.StatusTooManyRequests, Msg: "too many"}, ErrKindRateLimited, true, true},
+		{&APIError{Status: http.StatusBadGateway, Msg: "502"}, ErrKindUpstreamDown, false, false},
+		{errors.New("正文服务不可达: dial tcp refused"), ErrKindUpstreamDown, false, false},
+		{&APIError{Status: http.StatusOK, Body: `{"code":0}`}, ErrKindUnknown, false, false},
+		{pool.ErrExhausted, ErrKindRateLimited, true, true},
+	}
+	for i, c := range cases {
+		if got := ClassifyError(c.err); got != c.want {
+			t.Fatalf("case %d: ClassifyError = %v, want %v", i, got, c.want)
+		}
+		if got := ShouldRotateDevice(c.err); got != c.rotate {
+			t.Fatalf("case %d: ShouldRotateDevice = %v, want %v", i, got, c.rotate)
+		}
+		if got := IsRateLimited(c.err); got != c.limited {
+			t.Fatalf("case %d: IsRateLimited = %v, want %v", i, got, c.limited)
+		}
+	}
+}
+
+func TestActivatePremiumRequestShape(t *testing.T) {
+	var gotQuery map[string]string
+	var gotBody string
+
+	c := New(Options{})
+	c.http.Transport = handlerTransport{h: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQuery = map[string]string{}
+		for k := range r.URL.Query() {
+			gotQuery[k] = r.URL.Query().Get(k)
+		}
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		_, _ = w.Write([]byte(`{"code":0,"data":{"expire_time":"1767225600"}}`))
+	})}
+
+	old := privilegeAddURL
+	privilegeAddURL = "http://priv.test/reading/user/privilege/add/v"
+	defer func() { privilegeAddURL = old }()
+
+	exp, err := c.ActivatePremium(context.Background(), &pool.DeviceState{
+		DeviceID:  "7400000000000000001",
+		InstallID: "7400000000000000002",
+		Model:     "Pixel 4 XL",
+	})
+	if err != nil {
+		t.Fatalf("ActivatePremium: %v", err)
+	}
+	if exp != 1767225600 {
+		t.Fatalf("expire = %d", exp)
+	}
+	if gotQuery["device_id"] != "7400000000000000001" || gotQuery["iid"] != "7400000000000000002" {
+		t.Fatalf("query 设备参数不对: %v", gotQuery)
+	}
+	if !strings.Contains(gotBody, `"privilege_id":7210376203117531962`) {
+		t.Fatalf("body 缺少 privilege_id: %s", gotBody)
+	}
+}
