@@ -160,6 +160,7 @@ func main() {
 				logger.Printf("设备池初始化失败（首个请求会再试）: %v", err)
 			} else {
 				logger.Printf("设备池就绪：%s", devPool.Summary())
+				srv.syncActiveDeviceToNovel()
 			}
 			devPool.StartBackground(ctx)
 		}()

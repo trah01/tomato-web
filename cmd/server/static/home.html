@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>番茄阅读器-网页版 · 首页</title>
+<link rel="stylesheet" href="/site-settings.css">
 <style>
   :root{
     --bg:#f6f3ec; --fg:#2b2622; --muted:#8a8078; --line:#e2dbd0;
@@ -86,26 +87,6 @@
   .account-cookie summary{cursor:pointer}
   .account-cookie form{display:flex; flex-wrap:wrap; gap:8px; margin-top:10px}
   .account-cookie input{flex:1; min-width:0; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); padding:6px}
-
-  /* 站点设置面板 */
-  .set-dialog{width:min(520px,calc(100% - 28px))}
-  .set-sec{margin:0; padding:16px 0; border-top:1px solid var(--line)}
-  .set-sec:first-child{padding-top:4px; border-top:none}
-  .set-sec h3{margin:0 0 5px; font-size:14px; display:flex; align-items:center; gap:8px}
-  .set-sec h3 .set-state{font-weight:400}
-  .set-desc{margin:0 0 10px; color:var(--muted); font-size:12px; line-height:1.65}
-  .set-check{display:flex; align-items:center; gap:8px; font-size:13px; margin:0 0 10px; cursor:pointer}
-  .set-field{display:flex; flex-wrap:wrap; gap:8px; margin-bottom:8px}
-  .set-field input{flex:1 1 140px; min-width:0; padding:7px 10px; border:1px solid var(--line); border-radius:7px; background:var(--bg); color:var(--fg); font-size:13px; outline:none}
-  .set-field input:focus{border-color:var(--accent)}
-  .set-row{display:flex; flex-wrap:wrap; gap:8px; align-items:center}
-  .set-msg{min-height:18px; margin:8px 0 0; font-size:12px; color:var(--accent)}
-  .set-msg.err{color:#c0392b}
-  .set-state{color:var(--muted); font-size:12px}
-  .set-secret{width:100%; margin:8px 0; padding:8px 10px; border:1px dashed var(--line); border-radius:7px; background:var(--bg); color:var(--fg); font-family:ui-monospace,Menlo,monospace; font-size:12px; letter-spacing:.05em}
-  .set-radio{display:flex; gap:9px; align-items:flex-start; padding:10px 11px; margin-bottom:8px; border:1px solid var(--line); border-radius:8px; font-size:13px; cursor:pointer}
-  .set-radio input{margin:2px 0 0}
-  .set-radio em{display:block; margin-top:2px; color:var(--muted); font-size:12px; font-style:normal; line-height:1.55}
 
   /* 页脚声明 */
   .site-foot{

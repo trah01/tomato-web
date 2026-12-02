@@ -218,17 +218,35 @@ func (p *DevicePool) scheduleAutoReset() {
 	p.resetOn = true
 	p.mu.Unlock()
 
+	p.bgMu.Lock()
+	parent := p.bgCtx
+	p.bgMu.Unlock()
+	if parent == nil {
+		parent = context.Background()
+	}
+
 	go func() {
 		timer := time.NewTimer(delay)
 		defer timer.Stop()
-		<-timer.C
+		select {
+		case <-parent.Done():
+			p.mu.Lock()
+			p.resetOn = false
+			p.mu.Unlock()
+			return
+		case <-timer.C:
+		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		ctx, cancel := context.WithTimeout(parent, 90*time.Second)
 		defer cancel()
 		if err := p.Reset(ctx); err != nil {
+			p.mu.Lock()
+			p.resetOn = false
+			p.mu.Unlock()
 			p.log("设备池: 自动重置失败: %v", err)
 			return
 		}
-		p.log("设备池: 自动重置完成（%s）", p.Summary())
+		p.log("设备池: 自动重置完成（%s），后台继续补齐其余槽位", p.Summary())
+		p.fillWithContext(parent)
 	}()
 }

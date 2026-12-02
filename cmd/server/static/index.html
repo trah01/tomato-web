@@ -90,6 +90,11 @@
   header .hactions button:hover,#reader-shelf:not(:disabled):hover{
     color:var(--accent); background:rgba(232,86,42,.08);
   }
+  #btn-settings{
+    display:grid; place-items:center; width:34px; height:34px; padding:0;
+    border:1px solid var(--line); border-radius:8px; color:var(--fg);
+  }
+  #btn-settings:hover{border-color:var(--accent); color:var(--accent)}
   #reader-shelf{flex:none; border-color:var(--line); color:var(--fg)}
   #reader-shelf:disabled{cursor:default; color:var(--muted)}
   @media (max-width:600px){
@@ -423,6 +428,7 @@
   }
   .acct-tape:focus{border-color:var(--accent)}
 </style>
+<link rel="stylesheet" href="/site-settings.css">
 <link rel="stylesheet" href="/reader-document.css">
 <link rel="stylesheet" href="/reader-editor.css">
 </head>
@@ -438,6 +444,12 @@
     </div>
     <div class="hactions">
       <button id="nav-account" title="登录番茄账号，同步书架与阅读进度">登录</button>
+      <button id="btn-settings" type="button" title="站点设置" aria-label="站点设置">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="3"/>
+          <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.1A1.7 1.7 0 0 0 8.9 19.3a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.1A1.7 1.7 0 0 0 4.7 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34H9a1.7 1.7 0 0 0 1.03-1.56V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87V9a1.7 1.7 0 0 0 1.56 1.03H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1.03Z"/>
+        </svg>
+      </button>
     </div>
   </div>
   <div class="document-chrome" aria-hidden="true"></div>
@@ -925,12 +937,11 @@ const HIDE_AFTER = 60;   // 超过这个距离才开始响应
 const DELTA = 6;         // 滚动方向判定的最小位移
 
 function setBar(hidden) {
-  if (usesWindowTheme()) hidden = false;
-  if (hidden === barHidden) return;
-  barHidden = hidden;
-  bar.classList.toggle("hide", hidden);
-  bar.inert = hidden;
-  scrollArea.classList.toggle("topbar-hidden-at-start", hidden && scrollArea.scrollTop === 0);
+  // 顶栏保持固定可见，确保阅读页随时可以点击返回与站点设置（全屏模式仍由全屏样式独立控制）。
+  barHidden = false;
+  bar.classList.remove("hide");
+  bar.inert = false;
+  scrollArea.classList.remove("topbar-hidden-at-start");
 }
 
 // 主滚动容器
@@ -1775,5 +1786,6 @@ async function boot() {
 
 boot();
 </script>
+<script defer src="/home-settings.js"></script>
 </body>
 </html>

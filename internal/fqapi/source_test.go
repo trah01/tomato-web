@@ -102,13 +102,13 @@ func TestNovelServiceFetchAndCircuitShortCircuit(t *testing.T) {
 	// 批量请求 3 章，首章 502 后立即熔断并短路剩余章节，总共只请求 1 次而非 3 次。
 	_, _, err := cs.FetchBatch(context.Background(), "b1", []string{"c1", "c2", "c3"})
 	if err == nil {
-		t.Fatal("侧车 502 且无本地保底时应报错")
+		t.Fatal("远程签名服务 502 且无本地保底时应报错")
 	}
 	if hits.Load() != 1 {
-		t.Fatalf("侧车 502 应短路剩余章节，实际请求 %d 次，期望 1", hits.Load())
+		t.Fatalf("远程签名服务 502 应短路剩余章节，实际请求 %d 次，期望 1", hits.Load())
 	}
 	if IsRateLimited(err) {
-		t.Fatalf("侧车 502 不应误判为番茄风控限流: %v", err)
+		t.Fatalf("远程签名服务 502 不应误判为番茄风控限流: %v", err)
 	}
 
 	// 冷却后服务恢复，半开探测成功自动切回。
@@ -395,5 +395,64 @@ func TestFanqieSDKSearchUsesMainAppAIDAndFiltersNonText(t *testing.T) {
 	}
 	if len(res) != 2 || res[0].BookID != "7685271683908783129" || res[1].BookID != "7301873838831176731" {
 		t.Fatalf("应保留网文(genre=0)与出版书(genre=6)并过滤听书/漫剧/话题，实际=%+v", res)
+	}
+}
+
+func TestNovelServiceAutoRotatesDeviceOnRiskControl(t *testing.T) {
+	var syncedIDs []string
+	var fetchCalls atomic.Int32
+
+	ns := NewNovelService("http://novel.test", 5*time.Second)
+	ns.Client = &http.Client{Transport: handlerTransport{h: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/device":
+			var dev SignerDevice
+			_ = json.NewDecoder(r.Body).Decode(&dev)
+			syncedIDs = append(syncedIDs, dev.DeviceID)
+			_, _ = w.Write([]byte(`{"code":0}`))
+		case "/api/fqnovel/chapter/b1/c1":
+			if fetchCalls.Add(1) == 1 {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"code":403,"message":"触发风控"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":0,"data":{"chapterId":"c1","bookId":"b1","title":"第1章","txtContent":"切设备后自动取回的正文","wordCount":12}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})}}
+
+	state := pool.PoolState{
+		Slots: []*pool.PoolSlot{
+			{Index: 0, Device: &pool.DeviceState{DeviceID: "DEV_1", InstallID: "IID_1", Model: "MI 12"}, Health: pool.SlotHealthy, RegisteredAt: time.Now().UnixMilli()},
+			{Index: 1, Device: &pool.DeviceState{DeviceID: "DEV_2", InstallID: "IID_2", Model: "MI 12"}, Health: pool.SlotHealthy, RegisteredAt: time.Now().UnixMilli()},
+		},
+		ActiveIndex: 0,
+	}
+	raw, _ := json.Marshal(state)
+	poolPath := filepath.Join(t.TempDir(), "pool2.json")
+	if err := os.WriteFile(poolPath, raw, 0o600); err != nil {
+		t.Fatalf("write pool2: %v", err)
+	}
+	p2 := pool.New(pool.Options{
+		Path:     poolPath,
+		Size:     2,
+		Strategy: pool.StrategySticky,
+		Activate: func(ctx context.Context, st *pool.DeviceState) (string, error) { return "KEY_" + st.DeviceID, nil },
+	})
+	defer p2.Close()
+	if err := p2.Load(); err != nil {
+		t.Fatalf("Load pool2: %v", err)
+	}
+
+	res, err := ns.FetchChapterWithPool(context.Background(), p2, "b1", "c1")
+	if err != nil || res == nil || res.Content != "切设备后自动取回的正文" {
+		t.Fatalf("unidbg 命中 403 应自动切设备重试成功: res=%+v err=%v", res, err)
+	}
+	if len(syncedIDs) != 1 || syncedIDs[0] != "DEV_2" {
+		t.Fatalf("应自动推送 DEV_2 到 /api/device, 实际=%v", syncedIDs)
+	}
+	if fetchCalls.Load() != 2 {
+		t.Fatalf("应共请求 2 次（首败+换设备重试成功），实际=%d", fetchCalls.Load())
 	}
 }

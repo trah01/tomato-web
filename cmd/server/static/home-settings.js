@@ -1,8 +1,19 @@
-// 首页独立的「站点设置」面板：签名渠道、设备池、访问密码、两步验证、番茄账号绑定方式。
+// 全站共享的「站点设置」面板（首页、搜索页、书籍阅读页顶栏通用）：签名渠道、设备池、访问密码、两步验证、番茄账号绑定方式。
 // 这里只负责界面与交互，凭据校验和持久化都在服务端完成。
 (() => {
   const button = $("#btn-settings");
-  const dialog = $("#home-settings-dialog");
+  if (!button) return;
+  let dialog = $("#home-settings-dialog");
+  if (!dialog) {
+    dialog = el("dialog", {class: "account-dialog set-dialog", id: "home-settings-dialog", "aria-labelledby": "home-settings-title"}, [
+      el("div", {class: "account-head"}, [
+        el("h2", {id: "home-settings-title", text: "站点设置"}),
+        el("form", {method: "dialog"}, [el("button", {"aria-label": "关闭设置面板", text: "关闭"})])
+      ]),
+      el("div", {class: "account-body", id: "home-settings-body"})
+    ]);
+    document.body.appendChild(dialog);
+  }
   const body = $("#home-settings-body");
 
   let settings = null;
@@ -12,11 +23,7 @@
   let pending2FA = null; // 已生成但还没确认的两步验证密钥
 
   function postJSON(url, payload) {
-    return api(url, {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify(payload || {})
-    });
+    return api(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload || {})});
   }
 
   async function load() {
@@ -25,16 +32,11 @@
       api("/api/sign/status", {cache: "no-store"}).catch(() => null),
       api("/api/device/pool", {cache: "no-store"}).catch(() => null)
     ]);
-    settings = s;
-    signStatus = st;
-    poolStatus = pl;
+    settings = s; signStatus = st; poolStatus = pl;
     return settings;
   }
 
-  function stateText(on, onLabel, offLabel) {
-    return el("span", {class: "set-state", text: on ? onLabel : offLabel});
-  }
-
+  function stateText(on, onLabel, offLabel) { return el("span", {class: "set-state", text: on ? onLabel : offLabel}); }
   function appendNote(sec, kind, notes) {
     const item = notes[kind];
     if (item) sec.append(el("p", {class: "set-msg" + (item.error ? " err" : ""), text: item.text}));
@@ -64,22 +66,13 @@
     const save = el("button", {type: "button", text: "保存"});
 
     const fields = el("div", {class: "set-field"}, [username, password]);
-    const row = el("div", {class: "set-row"}, [save]);
-
-    function syncFields() {
-      // 取消勾选后仍要能点保存把密码关掉，只隐藏输入框
-      fields.hidden = !enable.checked;
-    }
+    const syncFields = () => { fields.hidden = !enable.checked; };
     enable.onchange = syncFields;
     syncFields();
 
     save.onclick = async () => {
       save.disabled = true;
-      const payload = {
-        enabled: enable.checked,
-        username: username.value.trim(),
-        password: password.value
-      };
+      const payload = {enabled: enable.checked, username: username.value.trim(), password: password.value};
       try {
         const result = await postJSON("/api/settings/access", payload);
         settings = result.settings;
@@ -90,7 +83,7 @@
       }
     };
 
-    sec.append(enableLabel, fields, row);
+    sec.append(enableLabel, fields, el("div", {class: "set-row"}, [save]));
     appendNote(sec, "access", notes);
     return sec;
   }
@@ -228,7 +221,14 @@
   /* ---- 签名与取数渠道 ---- */
 
   function signSection(notes) {
-    const saved = (settings && settings.sign) || {mode: "pure", serviceUrl: "", novelUrl: ""};
+    const rawSaved = (settings && settings.sign) || {mode: "pure", serviceUrl: "", novelUrl: ""};
+    const effectiveMode = (!rawSaved.serviceUrl && signStatus && signStatus.mode && signStatus.mode !== "pure")
+      ? signStatus.mode : (rawSaved.mode || "pure");
+    const saved = {
+      mode: effectiveMode,
+      serviceUrl: rawSaved.serviceUrl || (signStatus && signStatus.serviceURL) || "",
+      novelUrl: rawSaved.novelUrl || (signStatus && signStatus.novelURL) || ""
+    };
     const cfg = signDraft || saved;
     const modeLabels = {pure: "本地纯算", auto: "unidbg 优先", unidbg: "仅 unidbg"};
     let badge = modeLabels[saved.mode] || "本地纯算";
@@ -327,15 +327,15 @@
     const regCount = (p.slots && p.slots.length) || 0;
     sec.append(el("p", {
       class: "set-desc",
-      text: `当前活跃设备 ${id}（已注册 ${regCount}/${p.size} 台）。可调整设备数量（${minSize}-${maxSize} 台，新增槽位将在后台错峰注册），或重置旧设备池。`
+      text: `当前活跃设备 ${id}（已注册 ${regCount}/${p.size} 台）。系统会自动轮询、风控切设备、失效补员与耗尽自动重置；数量可在 ${minSize}-${maxSize} 台间调整。`
     }));
 
     const sizeInput = el("input", {type: "number", min: String(minSize), max: String(maxSize), step: "1", "aria-label": "设备池数量"});
     sizeInput.value = String(p.size || 5);
     const saveSizeBtn = el("button", {type: "button", text: "保存数量"});
-    const rotateBtn = el("button", {type: "button", text: "轮换设备"});
+    const rotateBtn = el("button", {type: "button", text: "手动轮换"});
     rotateBtn.disabled = p.healthy < 2;
-    const resetBtn = el("button", {type: "button", text: "刷新重置设备池"});
+    const resetBtn = el("button", {type: "button", text: "立即重置"});
 
     const run = async (url, payload, busyText, okMsg, btn) => {
       sizeInput.disabled = saveSizeBtn.disabled = rotateBtn.disabled = resetBtn.disabled = true;

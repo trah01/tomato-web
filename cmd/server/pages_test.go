@@ -54,6 +54,23 @@ func TestSearchAndHomePageRoutes(t *testing.T) {
 			t.Fatalf("home page should no longer contain inline search-panel dropdown")
 		}
 	})
+
+	t.Run("all main pages pin site settings button in topbar", func(t *testing.T) {
+		for _, path := range []string{"/", "/search", "/reader"} {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s status=%d, want 200", path, rec.Code)
+			}
+			body := rec.Body.String()
+			for _, want := range []string{`id="btn-settings"`, `/site-settings.css`, `/home-settings.js`} {
+				if !strings.Contains(body, want) {
+					t.Fatalf("GET %s missing %q", path, want)
+				}
+			}
+		}
+	})
 }
 
 func TestDevicePoolSizeEndpoint(t *testing.T) {

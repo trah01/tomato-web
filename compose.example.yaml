@@ -3,13 +3,39 @@
 # 首次使用请先复制为本地 compose.yaml（已加入 .gitignore，后续 git pull 不会校验或覆盖本地修改）：
 #   cp compose.example.yaml compose.yaml
 #
+# 如需绑定自备的 unidbg 签名服务（兼容社区 unidbg / fqnovel-unidbg 接口，非本仓库原创或分发内容）：
+#   1) 将下方 signer 服务的 image 替换为你的自备镜像，或取消注释 build 指向你本地的签名服务构建目录；
+#   2) signer 仅在容器内部网络 fanqie 监听 9999，不向宿主机暴露端口，fanqieweb 默认优先通过 http://signer:9999 调用。
+# 如仅用内置纯算（不部署 signer）：删掉 signer 服务与 depends_on，并注释 FQ_SIGN_SERVICE 即可。
+#
 # 启动：docker compose up -d --build
 # 停止：docker compose down
 # 查看状态：docker compose ps
 # 日志：docker compose logs -f
 
 services:
-  # 阅读器本体：对外只开 8080 这一个端口
+  # unidbg 签名服务（自备镜像或源码，仅内部网络可达，不映射到宿主机端口）
+  signer:
+    # build:
+    #   context: ./signer-java
+    #   dockerfile: Dockerfile
+    image: ${FQ_SIGNER_IMAGE:-fanqieweb-signer:local}
+    container_name: fanqieweb-signer
+    restart: unless-stopped
+    networks:
+      - fanqie
+    environment:
+      TZ: Asia/Shanghai
+      PORT: "9999"
+      THREADS: "4"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9999/api/fq-signature/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 90s
+
+  # 阅读器本体：对外只开 8080 这一个端口，默认优先走内部 signer 服务
   fanqieweb:
     build:
       context: .
@@ -17,17 +43,22 @@ services:
     image: fanqieweb:local
     container_name: fanqieweb
     restart: unless-stopped
+    depends_on:
+      signer:
+        condition: service_healthy
     networks:
       - fanqie
     ports:
       - "8080:8080"
     environment:
       TZ: Asia/Shanghai
+      # 默认通过容器内网连接 unidbg 签名/正文服务（异常时自动熔断回退本地纯算）
+      FQ_SIGN_SERVICE: http://signer:9999
       # 番茄账号登录凭据存在这里（数据卷内，不进镜像）
       FQ_ACCOUNT_FILE: /app/session/account.json
-      # 站点设置：访问密码、两步验证、番茄账号绑定方式
+      # 站点设置：访问密码、两步验证、番茄账号绑定方式、签名渠道与设备数
       FQ_SETTINGS_FILE: /app/session/settings.json
-      # 设备池：复用已注册的多台设备身份，403/风控时自动换设备（支持 1-20 台，也可在设置页在线调整）
+      # 设备池：复用已注册的多台设备身份，风控自动换设备、自动补员与自动重置
       FQ_DEVICE_POOL: /app/session/device_pool.json
       FQ_POOL_SIZE: "5"
       # 后台预取：单次批量取 5 章，2 并发（前台章优先），默认 800ms 间隔
@@ -37,8 +68,6 @@ services:
       FQ_PREFETCH_DELAY_MS: "800"
       # 旧版单设备文件，仅在设备池为空时用于迁移
       FQ_DEVICE_FILE: /app/session/device.json
-      # unidbg 签名服务（可选）：侧车跑在宿主机上时用 host.docker.internal
-      # FQ_SIGN_SERVICE: http://host.docker.internal:9999
     volumes:
       # 字体映射表：挂载后可以直接改宿主机的 data/font_map.json
       - ./data:/app/data:ro

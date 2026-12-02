@@ -18,10 +18,10 @@ const (
 	MaxSize = 20
 
 	failureThreshold  = 2
-	refillCooldown    = 24 * time.Hour
-	autoResetDelay    = 5 * time.Minute
-	autoResetThrottle = 24 * time.Hour
-	maintenancePeriod = 5 * time.Minute
+	refillCooldown    = 2 * time.Hour
+	autoResetDelay    = 2 * time.Minute
+	autoResetThrottle = 30 * time.Minute
+	maintenancePeriod = 2 * time.Minute
 )
 
 var staggerIntervals = []time.Duration{10 * time.Second, 20 * time.Second, 30 * time.Second}
@@ -69,6 +69,8 @@ type DevicePool struct {
 	rrCursor   int
 
 	bgMu     sync.Mutex
+	bgParent context.Context
+	bgCtx    context.Context
 	bgCancel context.CancelFunc
 	resetOn  bool
 }
@@ -175,6 +177,8 @@ func (p *DevicePool) StartBackground(parent context.Context) {
 		parent = context.Background()
 	}
 	ctx, cancel := context.WithCancel(parent)
+	p.bgParent = parent
+	p.bgCtx = ctx
 	p.bgCancel = cancel
 	p.bgMu.Unlock()
 

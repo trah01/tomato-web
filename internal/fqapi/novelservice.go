@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/local/fanqieweb/internal/fqapi/pool"
 	"github.com/local/fanqieweb/internal/resilience"
 )
 
@@ -37,7 +38,7 @@ func NewNovelService(baseURL string, timeout time.Duration) *NovelService {
 		Client:  &http.Client{Timeout: timeout},
 		breaker: resilience.NewCircuitBreaker(resilience.BreakerConfig{
 			Name:             "novel-service",
-			FailureThreshold: 2,
+			FailureThreshold: 3,
 			Cooldown:         30 * time.Second,
 			MaxCooldown:      5 * time.Minute,
 		}),
@@ -134,7 +135,7 @@ func (n *NovelService) FetchChapter(ctx context.Context, bookID, chapterID strin
 	}
 	if env.Code != 0 {
 		apiErr := &APIError{Status: resp.StatusCode, Body: string(raw), Msg: "正文服务业务错误: " + env.Message}
-		if n.breaker != nil {
+		if n.breaker != nil && !ShouldRotateDevice(apiErr) {
 			n.breaker.RecordFailure(apiErr.Error())
 		}
 		return nil, apiErr
@@ -180,6 +181,73 @@ type SignerDevice struct {
 	OSVersion   string `json:"osVersion"`
 	Resolution  string `json:"resolution"`
 	DPI         string `json:"dpi"`
+}
+
+// SignerDeviceFromState 将设备池状态转换为推送给 unidbg 的设备载荷。
+func SignerDeviceFromState(st *pool.DeviceState) SignerDevice {
+	if st == nil {
+		return SignerDevice{}
+	}
+	return SignerDevice{
+		DeviceID:    st.DeviceID,
+		InstallID:   st.InstallID,
+		CDID:        st.CDID,
+		DeviceBrand: st.Brand,
+		DeviceType:  st.Model,
+		OSVersion:   st.OSVersion,
+		Resolution:  st.Resolution,
+		DPI:         st.DPI,
+	}
+}
+
+// FetchChapterWithPool 联动设备池取章：命中风控/403/空正文时自动轮换下一台健康设备、
+// 推送 POST /api/device 同步给 unidbg 并自动重试；全池失效时由设备池自动触发重置。
+func (n *NovelService) FetchChapterWithPool(ctx context.Context, p *pool.DevicePool, bookID, chapterID string) (*ChapterResult, error) {
+	attempts := 1
+	if p != nil {
+		attempts = 2
+	}
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		activeID := ""
+		if p != nil {
+			if d := p.ActiveDevice(); d != nil {
+				activeID = d.DeviceID
+			}
+		}
+		res, err := n.FetchChapter(ctx, bookID, chapterID)
+		if err == nil && res != nil && strings.TrimSpace(res.Content) != "" {
+			if p != nil && activeID != "" {
+				p.ReportSuccess(activeID)
+			}
+			return res, nil
+		}
+		if err == nil {
+			err = &APIError{Status: http.StatusOK, Msg: "正文服务返回空正文"}
+		}
+		lastErr = err
+		if p == nil || i+1 >= attempts || !ShouldRotateDevice(err) {
+			return nil, err
+		}
+
+		rot, rerr := p.ReportFailure(ctx, activeID, err.Error())
+		if rerr != nil {
+			return nil, err
+		}
+		if (rot.Action == pool.ActionSwitched || rot.Action == pool.ActionAlreadySwitched) && rot.Session != nil {
+			syncCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			uerr := n.UpdateDevice(syncCtx, SignerDeviceFromState(&rot.Session.Device))
+			cancel()
+			if uerr == nil {
+				continue
+			}
+		}
+		return nil, err
+	}
+	return nil, lastErr
 }
 
 // UpdateDevice 让签名服务切换到指定设备。

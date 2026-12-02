@@ -60,24 +60,13 @@ func (s *server) applySignConfig(ctx context.Context, cfg sitesettings.Sign) (bo
 		if novel != nil {
 			n := novel
 			s.pool.SetOnSwitch(func(st *pool.DeviceState) {
-				syncCtx, cancel := context.WithTimeout(s.rootCtx, 20*time.Second)
-				defer cancel()
-				err := n.UpdateDevice(syncCtx, fqapi.SignerDevice{
-					DeviceID:    st.DeviceID,
-					InstallID:   st.InstallID,
-					CDID:        st.CDID,
-					DeviceBrand: st.Brand,
-					DeviceType:  st.Model,
-					OSVersion:   st.OSVersion,
-					Resolution:  st.Resolution,
-					DPI:         st.DPI,
-				})
-				if err != nil {
-					s.logger.Printf("同步设备到签名服务失败: %v", err)
-					return
-				}
-				s.logger.Printf("已把设备 %s 同步到签名服务", st.DeviceID)
+				s.syncDeviceToNovel(n, st)
 			})
+			if reachable {
+				if active := s.pool.ActiveDevice(); active != nil {
+					go s.syncDeviceToNovel(n, active)
+				}
+			}
 		} else {
 			s.pool.SetOnSwitch(nil)
 		}
@@ -92,6 +81,38 @@ func (s *server) applySignConfig(ctx context.Context, cfg sitesettings.Sign) (bo
 	s.signMu.Unlock()
 
 	return reachable, healthErr
+}
+
+func (s *server) syncDeviceToNovel(n *fqapi.NovelService, st *pool.DeviceState) {
+	if n == nil || st == nil || st.DeviceID == "" {
+		return
+	}
+	parent := s.rootCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	syncCtx, cancel := context.WithTimeout(parent, 15*time.Second)
+	defer cancel()
+	if err := n.UpdateDevice(syncCtx, fqapi.SignerDeviceFromState(st)); err != nil {
+		s.logger.Printf("同步设备到签名服务失败: %v", err)
+		return
+	}
+	s.logger.Printf("已把设备 %s 同步到签名服务", st.DeviceID)
+}
+
+func (s *server) syncActiveDeviceToNovel() {
+	if s.pool == nil {
+		return
+	}
+	s.signMu.RLock()
+	n := s.novel
+	s.signMu.RUnlock()
+	if n == nil {
+		return
+	}
+	if active := s.pool.ActiveDevice(); active != nil {
+		s.syncDeviceToNovel(n, active)
+	}
 }
 
 func (s *server) signStatusSnapshot() map[string]any {

@@ -111,7 +111,7 @@ func (e *SourceError) Error() string {
 	return strings.Join(e.Reasons, " / ")
 }
 
-// IsRateLimited 判断错误是否真正表示番茄侧风控限流（锁章预览、侧车 5xx 不计入限流）。
+// IsRateLimited 判断错误是否真正表示番茄侧风控限流（锁章预览、远程签名服务 5xx 不计入限流）。
 func IsRateLimited(err error) bool {
 	if err == nil {
 		return false
@@ -173,6 +173,13 @@ func (cs *ChapterSource) novelConfig() (*NovelService, bool) {
 	return cs.novel, cs.strictNovel
 }
 
+func (cs *ChapterSource) localPool() *pool.DevicePool {
+	if cs.Local == nil {
+		return nil
+	}
+	return cs.Local.poolRef()
+}
+
 // Fetch 依次尝试各通道，返回已解密、已做字体还原的正文与来源。
 func (cs *ChapterSource) Fetch(ctx context.Context, bookID, itemID string) (string, string, error) {
 	fail := &SourceError{}
@@ -181,16 +188,16 @@ func (cs *ChapterSource) Fetch(ctx context.Context, bookID, itemID string) (stri
 		return "", "", &SourceError{Reasons: []string{"未配置数据源"}}
 	}
 
-	// 1) unidbg 正文服务
+	// 1) unidbg 正文服务（命中风控/空正文时自动联动设备池切槽并重试）
 	if novel != nil {
 		if ctx.Err() != nil {
 			return "", "", ctx.Err()
 		}
-		res, err := novel.FetchChapter(ctx, bookID, itemID)
+		res, err := novel.FetchChapterWithPool(ctx, cs.localPool(), bookID, itemID)
 		switch {
 		case err != nil:
 			fail.Reasons = append(fail.Reasons, "正文服务: "+err.Error())
-			fail.RateLimited = fail.RateLimited || isThrottleCause(err)
+			fail.RateLimited = fail.RateLimited || ShouldRotateDevice(err)
 		case strings.TrimSpace(res.Content) == "":
 			fail.Reasons = append(fail.Reasons, "正文服务: 正文为空")
 		default:
@@ -212,7 +219,7 @@ func (cs *ChapterSource) Fetch(ctx context.Context, bookID, itemID string) (stri
 	html, err := cs.Local.FetchContentPure(ctx, bookID, itemID)
 	if err != nil {
 		fail.Reasons = append(fail.Reasons, "纯算通道: "+err.Error())
-		fail.RateLimited = fail.RateLimited || isThrottleCause(err)
+		fail.RateLimited = fail.RateLimited || ShouldRotateDevice(err)
 		poolExhausted = errors.Is(err, pool.ErrExhausted)
 	} else if cleaned := CleanContent(html); strings.TrimSpace(cleaned) != "" {
 		return cs.decode(cleaned), SourcePureSign, nil
@@ -225,7 +232,7 @@ func (cs *ChapterSource) Fetch(ctx context.Context, bookID, itemID string) (stri
 		got, err := cs.Local.FetchContentFullMget(ctx, bookID, []string{itemID})
 		if err != nil {
 			fail.Reasons = append(fail.Reasons, "DH通道: "+err.Error())
-			fail.RateLimited = fail.RateLimited || isThrottleCause(err)
+			fail.RateLimited = fail.RateLimited || ShouldRotateDevice(err)
 			poolExhausted = poolExhausted || errors.Is(err, pool.ErrExhausted)
 		} else if plain := got[itemID]; plain != "" {
 			if cleaned := CleanContent(plain); strings.TrimSpace(cleaned) != "" {
@@ -239,7 +246,7 @@ func (cs *ChapterSource) Fetch(ctx context.Context, bookID, itemID string) (stri
 		plains, err := cs.Local.BatchFullDecrypted(ctx, []string{itemID}, bookID)
 		if err != nil {
 			fail.Reasons = append(fail.Reasons, "App 通道: "+err.Error())
-			fail.RateLimited = fail.RateLimited || isThrottleCause(err)
+			fail.RateLimited = fail.RateLimited || ShouldRotateDevice(err)
 		} else if plain := plains[itemID]; plain != "" {
 			if cleaned := CleanContent(plain); strings.TrimSpace(cleaned) != "" {
 				return cs.decode(cleaned), SourceAppChannel, nil
@@ -255,7 +262,7 @@ func (cs *ChapterSource) Fetch(ctx context.Context, bookID, itemID string) (stri
 		webHTML, locked, err := cs.Local.Web().Chapter(ctx, itemID)
 		if err != nil {
 			fail.Reasons = append(fail.Reasons, "网页通道: "+err.Error())
-			fail.RateLimited = fail.RateLimited || isThrottleCause(err)
+			fail.RateLimited = fail.RateLimited || ShouldRotateDevice(err)
 		} else {
 			cleaned := CleanContent(webHTML)
 			switch {
@@ -286,8 +293,9 @@ func (cs *ChapterSource) FetchBatch(ctx context.Context, bookID string, itemIDs 
 	fail := &SourceError{}
 	source := ""
 
-	// 1) unidbg 正文服务逐章取；服务熔断/宕机立即短路。
+	// 1) unidbg 正文服务逐章取；服务熔断/宕机立即短路，风控自动联动换设备。
 	if novel != nil {
+		devPool := cs.localPool()
 		for _, id := range itemIDs {
 			if ctx.Err() != nil {
 				break
@@ -296,10 +304,10 @@ func (cs *ChapterSource) FetchBatch(ctx context.Context, bookID string, itemIDs 
 				fail.Reasons = append(fail.Reasons, "正文服务: 通道已熔断，跳过剩余批量章节")
 				break
 			}
-			res, err := novel.FetchChapter(ctx, bookID, id)
+			res, err := novel.FetchChapterWithPool(ctx, devPool, bookID, id)
 			if err != nil {
 				fail.Reasons = append(fail.Reasons, "正文服务: "+err.Error())
-				fail.RateLimited = fail.RateLimited || isThrottleCause(err)
+				fail.RateLimited = fail.RateLimited || ShouldRotateDevice(err)
 				if ClassifyError(err) == ErrKindUpstreamDown || !novel.Available() {
 					break
 				}
@@ -336,7 +344,7 @@ func (cs *ChapterSource) FetchBatch(ctx context.Context, bookID string, itemIDs 
 			got, err := cs.Local.BatchFullDecrypted(ctx, missing, bookID)
 			if err != nil {
 				fail.Reasons = append(fail.Reasons, "批量通道: "+err.Error())
-				fail.RateLimited = fail.RateLimited || isThrottleCause(err)
+				fail.RateLimited = fail.RateLimited || ShouldRotateDevice(err)
 			} else {
 				for id, plain := range got {
 					if text := cs.decode(CleanContent(plain)); strings.TrimSpace(text) != "" {
@@ -353,7 +361,7 @@ func (cs *ChapterSource) FetchBatch(ctx context.Context, bookID string, itemIDs 
 			got, err := cs.Local.FetchContentFullMget(ctx, bookID, missing)
 			if err != nil {
 				fail.Reasons = append(fail.Reasons, "DH批量通道: "+err.Error())
-				fail.RateLimited = fail.RateLimited || isThrottleCause(err)
+				fail.RateLimited = fail.RateLimited || ShouldRotateDevice(err)
 			} else {
 				for id, plain := range got {
 					if text := cs.decode(CleanContent(plain)); strings.TrimSpace(text) != "" {
@@ -377,11 +385,6 @@ func (cs *ChapterSource) FetchBatch(ctx context.Context, bookID string, itemIDs 
 		return nil, "", fail
 	}
 	return out, source, nil
-}
-
-func isThrottleCause(err error) bool {
-	k := ClassifyError(err)
-	return k == ErrKindRateLimited || k == ErrKindDeviceBlocked
 }
 
 func (cs *ChapterSource) decode(s string) string {
