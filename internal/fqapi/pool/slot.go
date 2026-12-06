@@ -60,6 +60,7 @@ type PoolSlot struct {
 	LastSuccessAt       int64        `json:"last_success_at,omitempty"`
 	RegisteredAt        int64        `json:"registered_at"`
 	RefillCooldownUntil int64        `json:"refill_cooldown_until,omitempty"`
+	SoftCooldownUntil   int64        `json:"soft_cooldown_until,omitempty"`
 
 	// contentKey 仅驻留内存，不持久化到磁盘，异常或切槽失效时清空。
 	contentKey string

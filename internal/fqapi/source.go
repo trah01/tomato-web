@@ -5,10 +5,10 @@ import (
 	"errors"
 	"net"
 	"net/http"
-	"regexp"
 	"strings"
 	"sync"
 
+	"github.com/local/fanqieweb/internal/fqapi/codec"
 	"github.com/local/fanqieweb/internal/fqapi/pool"
 	"github.com/local/fanqieweb/internal/fqapi/web"
 )
@@ -18,7 +18,7 @@ const (
 	SourceNovelService = "novel-service" // unidbg 正文服务（签名齐全）
 	SourcePureSign     = "pure-sign"     // 纯算签名 + App 内容接口
 	SourceFullMget     = "full-mget"     // novelfm DH 握手纯算保底通道
-	SourceAppChannel   = "app-channel"   // App 批量接口备用参数
+	SourceAppChannel   = "app-channel"   // App 批量内容通道
 	SourceWebChannel   = "web-channel"   // 网页接口（免签兜底）
 )
 
@@ -35,7 +35,10 @@ const (
 	ErrKindLockedPreview
 )
 
-var rateHints = []string{"风控", "限流", "ILLEGAL_ACCESS", "非法访问", "设备需更新"}
+var rateHints = []string{
+	"风控", "限流", "ILLEGAL_ACCESS", "非法访问", "设备需更新",
+	"code=110", "访问过于频繁", "操作频繁", "请求频繁",
+}
 
 // ClassifyError 对上游异常进行分类。
 func ClassifyError(err error) ErrorKind {
@@ -51,6 +54,8 @@ func ClassifyError(err error) ErrorKind {
 	var ae *APIError
 	if errors.As(err, &ae) {
 		switch {
+		case ae.Code == 110:
+			return ErrKindRateLimited
 		case ae.Status == http.StatusForbidden:
 			return ErrKindDeviceBlocked
 		case ae.Status == http.StatusTooManyRequests:
@@ -98,10 +103,11 @@ func ShouldRotateDevice(err error) bool {
 	return k == ErrKindDeviceBlocked || k == ErrKindRateLimited
 }
 
-// SourceError 汇总所有通道的失败原因，并精确标记是否命中番茄风控限流。
+// SourceError 汇总所有通道的失败原因，并精确标记是否命中风控及是否尚有健康设备可用。
 type SourceError struct {
-	Reasons     []string
-	RateLimited bool
+	Reasons          []string
+	RateLimited      bool
+	HasHealthyDevice bool
 }
 
 func (e *SourceError) Error() string {
@@ -111,7 +117,7 @@ func (e *SourceError) Error() string {
 	return strings.Join(e.Reasons, " / ")
 }
 
-// IsRateLimited 判断错误是否真正表示番茄侧风控限流（锁章预览、远程签名服务 5xx 不计入限流）。
+// IsRateLimited 判断错误是否表示番茄侧风控限流（锁章预览、远程签名服务 5xx 不计入限流）。
 func IsRateLimited(err error) bool {
 	if err == nil {
 		return false
@@ -122,6 +128,18 @@ func IsRateLimited(err error) bool {
 	}
 	k := ClassifyError(err)
 	return k == ErrKindRateLimited || k == ErrKindDeviceBlocked
+}
+
+// ShouldGlobalCooldown 判断是否需要进入全局暂停冷却：池内尚有未软冷却的健康设备时不冻结全局。
+func ShouldGlobalCooldown(err error) bool {
+	if !IsRateLimited(err) {
+		return false
+	}
+	var se *SourceError
+	if errors.As(err, &se) && se.HasHealthyDevice {
+		return false
+	}
+	return true
 }
 
 func containsRateHint(s string) bool {
@@ -135,11 +153,10 @@ func containsRateHint(s string) bool {
 
 // ChapterSource 把章节取数与多级保底切换集中在一处：
 //
-//	1) unidbg 正文服务（内置熔断器；strict 模式下不回退本地通道）
-//	2) 纯算签名通道（full/v + batch_full/v，自动设备轮询与异常切换）
+//	1) unidbg 正文服务（优先批量端点；连续风控自动短期熔断让出主链路）
+//	2) 纯算签名通道（统一设备指纹 batch_full/v + full/v，自动切槽重试）
 //	3) novelfm DH 握手通道（full/mget/v1，不依赖 registerkey）
-//	4) App 批量备用通道（同一会话原子解密）
-//	5) 网页免签保底通道
+//	4) 网页免签保底通道
 type ChapterSource struct {
 	Local   *Client
 	Decoder interface{ Decode(string) string }
@@ -180,7 +197,14 @@ func (cs *ChapterSource) localPool() *pool.DevicePool {
 	return cs.Local.poolRef()
 }
 
-// Fetch 依次尝试各通道，返回已解密、已做字体还原的正文与来源。
+func (cs *ChapterSource) finalizeFail(fail *SourceError) *SourceError {
+	if p := cs.localPool(); p != nil && p.HealthyCount() > 0 {
+		fail.HasHealthyDevice = true
+	}
+	return fail
+}
+
+// Fetch 依次尝试各通道，返回已解密、已做字体还原的正文与来源（已消除重复 batch_full 冗余请求）。
 func (cs *ChapterSource) Fetch(ctx context.Context, bookID, itemID string) (string, string, error) {
 	fail := &SourceError{}
 	novel, strictNovel := cs.novelConfig()
@@ -188,8 +212,8 @@ func (cs *ChapterSource) Fetch(ctx context.Context, bookID, itemID string) (stri
 		return "", "", &SourceError{Reasons: []string{"未配置数据源"}}
 	}
 
-	// 1) unidbg 正文服务（命中风控/空正文时自动联动设备池切槽并重试）
-	if novel != nil {
+	// 1) unidbg 正文服务（熔断期间 0ms 跳过；换设备仍风控时自动触发短期熔断）
+	if novel != nil && novel.Available() {
 		if ctx.Err() != nil {
 			return "", "", ctx.Err()
 		}
@@ -204,14 +228,17 @@ func (cs *ChapterSource) Fetch(ctx context.Context, bookID, itemID string) (stri
 			return cs.decode(res.Content), SourceNovelService, nil
 		}
 		if strictNovel {
-			return "", "", fail
+			return "", "", cs.finalizeFail(fail)
 		}
+	} else if novel != nil && strictNovel {
+		fail.Reasons = append(fail.Reasons, "正文服务: 通道冷却恢复中")
+		return "", "", cs.finalizeFail(fail)
 	}
 	if cs.Local == nil {
-		return "", "", fail
+		return "", "", cs.finalizeFail(fail)
 	}
 
-	// 2) 纯算签名通道（full/v + batch_full/v）
+	// 2) 纯算签名通道（内部已涵盖 batch_full/v 与单章 full/v，不再在下方重复打 batch_full）
 	poolExhausted := false
 	if ctx.Err() != nil {
 		return "", "", ctx.Err()
@@ -233,7 +260,6 @@ func (cs *ChapterSource) Fetch(ctx context.Context, bookID, itemID string) (stri
 		if err != nil {
 			fail.Reasons = append(fail.Reasons, "DH通道: "+err.Error())
 			fail.RateLimited = fail.RateLimited || ShouldRotateDevice(err)
-			poolExhausted = poolExhausted || errors.Is(err, pool.ErrExhausted)
 		} else if plain := got[itemID]; plain != "" {
 			if cleaned := CleanContent(plain); strings.TrimSpace(cleaned) != "" {
 				return cs.decode(cleaned), SourceFullMget, nil
@@ -241,20 +267,7 @@ func (cs *ChapterSource) Fetch(ctx context.Context, bookID, itemID string) (stri
 		}
 	}
 
-	// 4) App 批量备用通道
-	if !poolExhausted && ctx.Err() == nil {
-		plains, err := cs.Local.BatchFullDecrypted(ctx, []string{itemID}, bookID)
-		if err != nil {
-			fail.Reasons = append(fail.Reasons, "App 通道: "+err.Error())
-			fail.RateLimited = fail.RateLimited || ShouldRotateDevice(err)
-		} else if plain := plains[itemID]; plain != "" {
-			if cleaned := CleanContent(plain); strings.TrimSpace(cleaned) != "" {
-				return cs.decode(cleaned), SourceAppChannel, nil
-			}
-		}
-	}
-
-	// 5) 网页免签保底通道
+	// 4) 网页免签保底通道（免费章兜底）
 	if ctx.Err() != nil {
 		return "", "", ctx.Err()
 	}
@@ -276,7 +289,7 @@ func (cs *ChapterSource) Fetch(ctx context.Context, bookID, itemID string) (stri
 		}
 	}
 
-	return "", "", fail
+	return "", "", cs.finalizeFail(fail)
 }
 
 // FetchBatch 批量取章，返回「itemId → 已清洗正文」与主要来源。
@@ -293,42 +306,32 @@ func (cs *ChapterSource) FetchBatch(ctx context.Context, bookID string, itemIDs 
 	fail := &SourceError{}
 	source := ""
 
-	// 1) unidbg 正文服务逐章取；服务熔断/宕机立即短路，风控自动联动换设备。
-	if novel != nil {
-		devPool := cs.localPool()
-		for _, id := range itemIDs {
-			if ctx.Err() != nil {
-				break
-			}
-			if !novel.Available() {
-				fail.Reasons = append(fail.Reasons, "正文服务: 通道已熔断，跳过剩余批量章节")
-				break
-			}
-			res, err := novel.FetchChapterWithPool(ctx, devPool, bookID, id)
-			if err != nil {
-				fail.Reasons = append(fail.Reasons, "正文服务: "+err.Error())
-				fail.RateLimited = fail.RateLimited || ShouldRotateDevice(err)
-				if ClassifyError(err) == ErrKindUpstreamDown || !novel.Available() {
-					break
+	// 1) unidbg 正文服务批量取章；连续风控自动短期熔断并立即交由本地批量通道接管。
+	if novel != nil && novel.Available() {
+		got, err := novel.FetchBatchWithPool(ctx, cs.localPool(), bookID, itemIDs)
+		if err != nil {
+			fail.Reasons = append(fail.Reasons, "正文服务: "+err.Error())
+			fail.RateLimited = fail.RateLimited || ShouldRotateDevice(err)
+		} else {
+			for id, rawText := range got {
+				if text := cs.decode(rawText); strings.TrimSpace(text) != "" {
+					out[id] = text
+					source = SourceNovelService
 				}
-				continue
 			}
-			text := cs.decode(res.Content)
-			if strings.TrimSpace(text) == "" {
-				continue
-			}
-			out[id] = text
-			source = SourceNovelService
 		}
 		if strictNovel {
 			if len(out) > 0 {
 				return out, source, nil
 			}
-			return nil, "", fail
+			return nil, "", cs.finalizeFail(fail)
 		}
+	} else if novel != nil && strictNovel {
+		fail.Reasons = append(fail.Reasons, "正文服务: 通道冷却恢复中")
+		return nil, "", cs.finalizeFail(fail)
 	}
 
-	// 2) 缺失章节走 batch_full + full/mget DH 保底
+	// 2) 缺失章节走本地统一指纹 batch_full + full/mget DH 批量保底
 	if cs.Local != nil && ctx.Err() == nil {
 		collectMissing := func() []string {
 			missing := make([]string, 0, len(itemIDs))
@@ -340,11 +343,13 @@ func (cs *ChapterSource) FetchBatch(ctx context.Context, bookID string, itemIDs 
 			return missing
 		}
 
+		poolExhausted := false
 		if missing := collectMissing(); len(missing) > 0 {
 			got, err := cs.Local.BatchFullDecrypted(ctx, missing, bookID)
 			if err != nil {
 				fail.Reasons = append(fail.Reasons, "批量通道: "+err.Error())
 				fail.RateLimited = fail.RateLimited || ShouldRotateDevice(err)
+				poolExhausted = errors.Is(err, pool.ErrExhausted)
 			} else {
 				for id, plain := range got {
 					if text := cs.decode(CleanContent(plain)); strings.TrimSpace(text) != "" {
@@ -357,7 +362,7 @@ func (cs *ChapterSource) FetchBatch(ctx context.Context, bookID string, itemIDs 
 			}
 		}
 
-		if missing := collectMissing(); len(missing) > 0 && bookID != "" && ctx.Err() == nil {
+		if missing := collectMissing(); len(missing) > 0 && !poolExhausted && bookID != "" && ctx.Err() == nil {
 			got, err := cs.Local.FetchContentFullMget(ctx, bookID, missing)
 			if err != nil {
 				fail.Reasons = append(fail.Reasons, "DH批量通道: "+err.Error())
@@ -382,7 +387,7 @@ func (cs *ChapterSource) FetchBatch(ctx context.Context, bookID string, itemIDs 
 		if len(fail.Reasons) == 0 {
 			fail.Reasons = append(fail.Reasons, "批量接口未返回可用正文")
 		}
-		return nil, "", fail
+		return nil, "", cs.finalizeFail(fail)
 	}
 	return out, source, nil
 }
@@ -394,57 +399,8 @@ func (cs *ChapterSource) decode(s string) string {
 	return cs.Decoder.Decode(s)
 }
 
-// ---- 正文清洗 ----
-
-var (
-	reTags     = regexp.MustCompile(`<[^>]+>`)
-	reSpaces   = regexp.MustCompile(`[ \t\p{Zs}]+`)
-	rePGCVoice = regexp.MustCompile(`\{!--\s*PGC_VOICE:.*?--\}`)
-	reFmAsr    = regexp.MustCompile(`(?s)<[^>]*novel-fm-asr[^>]*>.*?</[^>]+>`)
-)
-
 // CleanContent 把章节 HTML 清洗成纯文本段落。
-func CleanContent(html string) string {
-	s := reFmAsr.ReplaceAllString(html, "")
-	s = rePGCVoice.ReplaceAllString(s, "")
-	for _, tag := range []string{"</p>", "</div>", "<br>", "<br/>", "<br />"} {
-		s = strings.ReplaceAll(s, tag, "\n")
-	}
-	s = reTags.ReplaceAllString(s, "")
-	s = strings.NewReplacer("&nbsp;", " ", "&amp;", "&", "&lt;", "<", "&gt;", ">", "&quot;", `"`).Replace(s)
-	s = reSpaces.ReplaceAllString(s, "")
-
-	lines := strings.Split(s, "\n")
-	out := make([]string, 0, len(lines))
-	for _, ln := range lines {
-		ln = strings.TrimSpace(ln)
-		if ln != "" {
-			out = append(out, ln)
-		}
-	}
-	return strings.Join(out, "\n\n")
-}
+func CleanContent(html string) string { return codec.CleanContent(html) }
 
 // StripTitlePrefix 去掉正文开头重复的章节标题。
-func StripTitlePrefix(title, content string) string {
-	want := strings.Join(strings.Fields(title), "")
-	if want == "" || content == "" {
-		return content
-	}
-	ti := 0
-	i := 0
-	for ; i < len(content) && ti < len(want); i++ {
-		c := content[i]
-		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
-			continue
-		}
-		if c != want[ti] {
-			return content
-		}
-		ti++
-	}
-	if ti < len(want) {
-		return content
-	}
-	return strings.TrimLeft(content[i:], " \t\r\n\u3000\u00a0")
-}
+func StripTitlePrefix(title, content string) string { return codec.StripTitlePrefix(title, content) }

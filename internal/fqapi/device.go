@@ -39,9 +39,91 @@ type Device struct {
 	spec *deviceSpec
 }
 
-// Cookie 拼装 install_id cookie。
+// Cookie 拼装 install_id cookie；未分配 install_id 时返回空串。
 func (d *Device) Cookie() string {
+	if d == nil || d.InstallID == "" {
+		return ""
+	}
 	return "store-region=cn-zj; store-region-src=did; install_id=" + d.InstallID
+}
+
+// AppUA 返回与当前设备机型、系统版本及国内版包名一致的客户端 User-Agent。
+func (d *Device) AppUA() string {
+	osVer, model := "12", "MI 12"
+	if d != nil {
+		osVer = firstNonEmpty(d.OSVersion, osVer)
+		model = firstNonEmpty(d.Model, model)
+	}
+	return fmt.Sprintf("%s/%s (Linux; U; Android %s; zh_CN; %s; Build/V417IR;tt-ok/3.12.13.4-tiktok)",
+		cnPkgName, cnVersionCode, osVer, model)
+}
+
+// ReaderQuery 构造与注册设备指纹严格一致的阅读/书城接口查询参数。
+func (d *Device) ReaderQuery(extra map[string]string) url.Values {
+	nowMs := time.Now().UnixMilli()
+	brand, model, osVer, dpi, res := "Xiaomi", "MI 12", "12", "480", "2400*1080"
+	did, iid, cdid := "", "", ""
+	if d != nil {
+		brand = firstNonEmpty(d.Brand, brand)
+		model = firstNonEmpty(d.Model, model)
+		osVer = firstNonEmpty(d.OSVersion, osVer)
+		dpi = firstNonEmpty(d.DPI, dpi)
+		res = firstNonEmpty(d.Resolution, res)
+		did = d.DeviceID
+		iid = d.InstallID
+		cdid = d.CDID
+	}
+	osAPI := "32"
+	switch osVer {
+	case "10":
+		osAPI = "29"
+	case "13":
+		osAPI = "33"
+	}
+	q := url.Values{
+		"aid": {aid}, "app_name": {appName}, "channel": {cnChannel}, "device_platform": {devicePlatform},
+		"os": {"android"}, "ssmix": {"a"}, "ac": {"wifi"}, "language": {"zh"}, "host_abi": {"arm64-v8a"},
+		"dragon_device_type": {"phone"}, "compliance_status": {"0"}, "need_personal_recommend": {"1"},
+		"player_so_load": {"1"}, "is_android_pad_screen": {"0"}, "version_code": {cnVersionCode},
+		"version_name": {cnVersionName}, "manifest_version_code": {cnVersionCode},
+		"update_version_code": {cnVersionCode}, "pv_player": {cnVersionCode},
+		"device_brand": {brand}, "device_type": {model}, "os_version": {osVer}, "os_api": {osAPI},
+		"dpi": {dpi}, "resolution": {res}, "_rticket": {formatInt64(nowMs)}, "ts": {formatInt64(nowMs / 1000)},
+	}
+	if did != "" {
+		q.Set("device_id", did)
+	}
+	if iid != "" {
+		q.Set("iid", iid)
+	}
+	if cdid != "" {
+		q.Set("cdid", cdid)
+	}
+	for k, v := range extra {
+		q.Set(k, v)
+	}
+	return q
+}
+
+// ReaderHeaders 构造与设备身份匹配的 App 阅读请求头。
+func (d *Device) ReaderHeaders() map[string]string {
+	nowMs := time.Now().UnixMilli()
+	hdr := map[string]string{
+		"User-Agent":                d.AppUA(),
+		"Accept":                    "application/json; charset=utf-8,application/x-protobuf",
+		"Accept-Encoding":           "gzip",
+		"x-xs-from-web":             "0",
+		"x-ss-req-ticket":           formatInt64(nowMs),
+		"x-vc-bdturing-sdk-version": "3.7.4.cn",
+		"lc":                        "101",
+		"sdk-version":               "2",
+		"x-tt-store-region":         "cn-zj",
+		"x-tt-store-region-src":     "did",
+	}
+	if ck := d.Cookie(); ck != "" {
+		hdr["Cookie"] = ck
+	}
+	return hdr
 }
 
 func (d *Device) openUDID() string {
@@ -327,41 +409,4 @@ func (c *Client) appAlertCheck(ctx context.Context, dev *Device) {
 		hdr[k] = v
 	}
 	_, _, _ = c.doRaw(ctx, http.MethodGet, target, hdr, nil)
-}
-
-func (c *Client) registerKeyLegacyFor(ctx context.Context, dev *Device) (string, error) {
-	if dev == nil || dev.DeviceID == "" {
-		return "", errors.New("设备未注册")
-	}
-	content, err := codec.RegisterKeyContentLegacy(dev.DeviceID)
-	if err != nil {
-		return "", err
-	}
-	payload := fmt.Sprintf(`{"content":%q,"keyver":1}`, content)
-	q := url.Values{"aid": {aid}, "device_id": {dev.DeviceID}, "iid": {dev.InstallID}}
-
-	target := keyURL + "?" + q.Encode()
-	hdr := map[string]string{
-		"User-Agent":      userAgentApp,
-		"Content-Type":    "application/x-www-form-urlencoded",
-		"x-ss-req-ticket": formatInt64(time.Now().UnixMilli()),
-		"x-ss-stub":       strings.ToUpper(signer.MD5Hex(payload)),
-	}
-	for k, v := range c.signForURLWithGorgon(ctx, target, q, dev.Cookie(), []byte(payload)) {
-		hdr[k] = v
-	}
-
-	raw, status, err := c.doRaw(ctx, http.MethodPost, target, hdr, []byte(payload))
-	if err != nil {
-		return "", err
-	}
-	var kr struct {
-		Data struct {
-			Key string `json:"key"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(raw, &kr); err != nil || kr.Data.Key == "" {
-		return "", &APIError{Status: status, Body: string(raw), Msg: "内容密钥申请失败"}
-	}
-	return codec.DecryptContentKey(kr.Data.Key)
 }

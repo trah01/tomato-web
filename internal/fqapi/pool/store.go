@@ -126,6 +126,31 @@ func (p *DevicePool) ActiveDevice() *DeviceState {
 	return &st
 }
 
+// ActiveSession 返回当前活跃槽位快照（含已激活的内存密钥，未激活时 ContentKey 为空）。
+func (p *DevicePool) ActiveSession() *Session {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	slot := p.activeSlotLocked()
+	if slot == nil || slot.Device == nil {
+		return nil
+	}
+	return &Session{SlotIndex: slot.Index, Device: *slot.Device, ContentKey: slot.contentKey}
+}
+
+// HealthyCount 返回当前池内处于健康状态且未进入软冷却的槽位数。
+func (p *DevicePool) HealthyCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	nowMs := p.now().UnixMilli()
+	ready := 0
+	for _, s := range p.state.Slots {
+		if s != nil && s.Health == SlotHealthy && s.Device != nil && s.SoftCooldownUntil <= nowMs {
+			ready++
+		}
+	}
+	return ready
+}
+
 // State 返回池状态深拷贝。
 func (p *DevicePool) State() PoolState {
 	p.mu.Lock()

@@ -294,3 +294,33 @@ func TestPoolResizeExpandAndShrink(t *testing.T) {
 		}
 	}
 }
+
+func TestPoolUnverifiedDoesNotDeadlockRemainingHealthySlots(t *testing.T) {
+	p, _, _ := newTestPool(t, 4, StrategySticky)
+	mustFill(t, p)
+	ctx := context.Background()
+
+	slot0 := p.State().Slots[0].Device.DeviceID
+	slot1 := p.State().Slots[1].Device.DeviceID
+	slot2 := p.State().Slots[2].Device.DeviceID
+
+	// 槽 0 失败 -> 软切到槽 1；槽 1 紧接着失败触发单轮 unverified 刹车。
+	res1, err := p.ReportFailure(ctx, slot0, "code=110 ILLEGAL_ACCESS")
+	if err != nil || res1.Action != ActionSwitched || res1.Session.Device.DeviceID != slot1 {
+		t.Fatalf("槽 0 失败应切到槽 1: res=%+v err=%v", res1, err)
+	}
+	res2, err := p.ReportFailure(ctx, slot1, "code=110 ILLEGAL_ACCESS")
+	if err != nil || res2.Action != ActionStop {
+		t.Fatalf("连续切槽失败当轮应刹车: res=%+v err=%v", res2, err)
+	}
+
+	// 下一轮请求 Acquire 不应永久卡死在故障的槽 1，而应自动推进到健康的槽 2。
+	nextSess, err := p.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("Acquire 失败: %v", err)
+	}
+	if nextSess.Device.DeviceID != slot2 {
+		t.Fatalf("下一轮请求应推进到健康槽 2 (%s)，实际仍卡在 %s", slot2, nextSess.Device.DeviceID)
+	}
+}
+

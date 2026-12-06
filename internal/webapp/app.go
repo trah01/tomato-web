@@ -93,13 +93,13 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 		cfg.Timeout = 20
 	}
 	if cfg.PrefetchWorker <= 0 {
-		cfg.PrefetchWorker = 2
+		cfg.PrefetchWorker = 1
 	}
 	if cfg.PrefetchDelay <= 0 {
-		cfg.PrefetchDelay = 800 * time.Millisecond
+		cfg.PrefetchDelay = 1200 * time.Millisecond
 	}
 	if cfg.PrefetchBatch <= 0 {
-		cfg.PrefetchBatch = 5
+		cfg.PrefetchBatch = 15
 	}
 	if cfg.PoolSize <= 0 {
 		cfg.PoolSize = pool.DefaultSize

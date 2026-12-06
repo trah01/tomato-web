@@ -181,8 +181,8 @@ FQ_SIGN_SERVICE=http://127.0.0.1:9999 ./start.sh
 
 连上之后：
 
-- 取正文优先走签名服务的 `/api/fqnovel/chapter/...`（整章由该服务完成签名、拉取、解密与去混淆）；命中风控或空正文时会自动联动设备池换设备并推送 `POST /api/device` 重试，仍失败再回退纯算 → DH 通道 → 批量 → 网页通道
-- 本服务自己发的签名请求优先走外部签名服务，不可达或未返回签名时自动熔断并退回纯算
+- 取正文优先走签名服务的批量接口 `POST /api/fqnovel/chapter/batch`（单章回退 `/api/fqnovel/chapter/{bookId}/{chapterId}`）；命中风控或空正文时会自动联动设备池切换健康设备并同步已激活内容密钥重试，连续风控立即短期熔断并无缝交由本地纯算批量通道 → DH 通道 → 网页通道接管
+- 本服务自己发的签名请求优先透传真实请求头走外部签名服务，不可达或未返回签名时自动熔断并退回纯算
 - 服务启动、设备池切槽、手动轮换或自动重置时，都会自动把当前活跃设备同步给签名服务
 - 签名服务未配置或不可达时不影响启动，直接按本地纯算运行
 
@@ -192,6 +192,7 @@ FQ_SIGN_SERVICE=http://127.0.0.1:9999 ./start.sh
 GET  /api/fq-signature/health
 POST /api/fq-signature/generateSignatureWithMap
 POST /api/fq-signature/generateSignature
+POST /api/fqnovel/chapter/batch
 GET  /api/fqnovel/chapter/{bookId}/{chapterId}
 POST /api/device
 ```
@@ -214,10 +215,10 @@ curl -s http://127.0.0.1:8080/api/sign/status
 | `-font-map` | `FQ_FONT_MAP` | `data/font_map.json` | 字体映射表位置 |
 | `-account-file` | `FQ_ACCOUNT_FILE` | `data/account.json` | 番茄登录凭据保存位置 |
 | `-settings-file` | `FQ_SETTINGS_FILE` | `data/settings.json` | 站点设置保存位置 |
-| `-prefetch-window` | `FQ_PREFETCH_WINDOW` | `3` | 后台预取前后几章，`0` 表示关闭窗口预取 |
-| `-prefetch-batch` | `FQ_PREFETCH_BATCH` | `5` | 单次批量请求最多取几章，翻页/滚动预取按这个合并 |
-| `-prefetch-workers` | `FQ_PREFETCH_WORKERS` | `2` | 取章并发数（前台当前章优先于后台预取） |
-| `-prefetch-delay-ms` | `FQ_PREFETCH_DELAY_MS` | `800` | 两次取章之间的最小间隔（毫秒），被限流时调大 |
+| `-prefetch-window` | `FQ_PREFETCH_WINDOW` | `5` | 后台预取前后几章，`0` 表示关闭窗口预取 |
+| `-prefetch-batch` | `FQ_PREFETCH_BATCH` | `15` | 单次批量请求最多合并取几章（大幅降低请求频次） |
+| `-prefetch-workers` | `FQ_PREFETCH_WORKERS` | `1` | 取章串行工作协程数（前台当前章优先于后台预取，防止并发冲撞风控） |
+| `-prefetch-delay-ms` | `FQ_PREFETCH_DELAY_MS` | `1200` | 两次取章之间的最小间隔（毫秒，后台预取自动叠加随机抖动） |
 | `-device-pool` | `FQ_DEVICE_POOL` | `data/device_pool.json` | 设备池保存位置；留空则退化为旧的单设备模式 |
 | `-pool-size` | `FQ_POOL_SIZE` | `5` | 设备池槽位数（1–20，也可在设置页在线修改） |
 | `-device-file` | `FQ_DEVICE_FILE` | `data/device.json` | 旧版单设备身份文件，仅在设备池为空时用于迁移 |

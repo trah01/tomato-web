@@ -222,3 +222,83 @@ func TestWarmItemIDsSplitsIntoBatches(t *testing.T) {
 		t.Fatalf("6 章按 Batch=3 应拆分为 2 批各 3 章, 实际=%v", batches)
 	}
 }
+
+func TestFailedBackgroundBatchDoesNotFanOutSingleFetches(t *testing.T) {
+	var singleCalls int
+	var mu sync.Mutex
+	f := &stubFetcher{
+		batchFn: func(ctx context.Context, bookID string, itemIDs []string) (map[string]string, string, error) {
+			return nil, "", errors.New("batch upstream error")
+		},
+		fetchFn: func(ctx context.Context, bookID, itemID string) (string, string, error) {
+			mu.Lock()
+			singleCalls++
+			mu.Unlock()
+			return "", "", errors.New("single upstream error")
+		},
+	}
+	c := newWithFetcher(f, Options{Workers: 1, Delay: time.Millisecond, Batch: 5})
+	defer c.Close()
+
+	c.WarmItemIDs("b1", []string{"c1", "c2", "c3", "c4", "c5"})
+	for _, id := range []string{"c1", "c2", "c3", "c4", "c5"} {
+		_, _ = c.WaitFor(context.Background(), id, time.Second)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if singleCalls != 0 {
+		t.Fatalf("后台批量预取失败不应拆成 %d 次逐章请求风暴，期望 0", singleCalls)
+	}
+}
+
+func TestRequestWithNeighborsCoalescesIntoSingleBatchAndAvoidsPrematureCooldown(t *testing.T) {
+	var batchIDs []string
+	var singleCalls int
+	f := &stubFetcher{
+		batchFn: func(ctx context.Context, bookID string, itemIDs []string) (map[string]string, string, error) {
+			batchIDs = append([]string(nil), itemIDs...)
+			out := make(map[string]string, len(itemIDs))
+			for _, id := range itemIDs {
+				out[id] = "正文-" + id
+			}
+			return out, fqapi.SourceAppChannel, nil
+		},
+		fetchFn: func(ctx context.Context, bookID, itemID string) (string, string, error) {
+			singleCalls++
+			return "", "", errors.New("unexpected single fetch")
+		},
+	}
+	c := newWithFetcher(f, Options{Workers: 1, Delay: time.Millisecond, Batch: 4})
+	defer c.Close()
+
+	upcoming := []web.ChapterMeta{{ItemID: "c2"}, {ItemID: "c3"}, {ItemID: "c4"}, {ItemID: "c5"}}
+	_, ready := c.RequestWithNeighbors("b1", web.ChapterMeta{ItemID: "c1"}, upcoming)
+	if ready {
+		t.Fatal("首次请求不应命中缓存")
+	}
+	e, err := c.WaitFor(context.Background(), "c1", time.Second)
+	if err != nil || e.Content != "正文-c1" {
+		t.Fatalf("WaitFor(c1) 失败: e=%+v err=%v", e, err)
+	}
+	if len(batchIDs) != 4 || singleCalls != 0 {
+		t.Fatalf("点章应顺带合并为单次 4 章批量请求: batchIDs=%v singleCalls=%d", batchIDs, singleCalls)
+	}
+	if _, hit := c.Request("b1", web.ChapterMeta{ItemID: "c3"}); !hit {
+		t.Fatal("顺带批量拉取的后续章节 c3 应直接命中内存缓存")
+	}
+
+	// 单台设备报错但池内仍有健康设备时（HasHealthyDevice=true），不应触发全局 30 秒冻结。
+	c2 := newWithFetcher(&stubFetcher{
+		fetchFn: func(ctx context.Context, bookID, itemID string) (string, string, error) {
+			return "", "", &fqapi.SourceError{Reasons: []string{"单设备风控"}, RateLimited: true, HasHealthyDevice: true}
+		},
+	}, Options{Workers: 1, Delay: time.Millisecond})
+	defer c2.Close()
+	c2.Request("b1", web.ChapterMeta{ItemID: "x1"})
+	_, _ = c2.WaitFor(context.Background(), "x1", time.Second)
+	if c2.Paused() {
+		t.Fatal("池内仍有未冷却的健康设备时不应一刀切冻结全局取章")
+	}
+}
+
+

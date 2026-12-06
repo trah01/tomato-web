@@ -110,6 +110,49 @@ func TestSearchAndHomePageRoutes(t *testing.T) {
 			t.Fatalf("injectDesktopMacAttr got %q", string(got))
 		}
 	})
+
+	t.Run("reader window themes serve responsive css and interactive scripts without screenshot backgrounds", func(t *testing.T) {
+		for _, asset := range []string{
+			"/reader-window-data.js",
+			"/reader-document.js",
+			"/reader-editor.js",
+			"/reader-document.css",
+			"/reader-editor.css",
+		} {
+			req := httptest.NewRequest(http.MethodGet, asset, nil)
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
+				t.Fatalf("GET %s status=%d len=%d", asset, rec.Code, rec.Body.Len())
+			}
+			body := rec.Body.String()
+			if strings.HasSuffix(asset, ".css") {
+				if !strings.Contains(body, "var(--win-scale") {
+					t.Fatalf("%s missing responsive --win-scale variable", asset)
+				}
+				for _, legacyPNG := range []string{"reader-wps-header.png", "reader-editor-header.png", "reader-wps-footer.png", "reader-editor-footer.png"} {
+					if strings.Contains(body, legacyPNG) {
+						t.Fatalf("%s still references static screenshot %q", asset, legacyPNG)
+					}
+				}
+			}
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "/reader", nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		readerHTML := rec.Body.String()
+		for _, want := range []string{
+			`/reader-window-data.js`,
+			`/reader-document.js`,
+			`/reader-editor.js`,
+			`notifyWindowThemeChapterChange()`,
+		} {
+			if !strings.Contains(readerHTML, want) {
+				t.Fatalf("/reader missing %q", want)
+			}
+		}
+	})
 }
 
 func TestDevicePoolSizeEndpoint(t *testing.T) {
@@ -221,3 +264,19 @@ func TestEmbeddedFontMapFallback(t *testing.T) {
 		t.Fatalf("expected non-empty font map, loaded=%q", loaded)
 	}
 }
+
+func TestRateLimitDetailReflectsActiveSignMode(t *testing.T) {
+	srv := &App{signMode: "pure"}
+	if strings.Contains(srv.rateLimitDetail(), "签名服务") {
+		t.Fatalf("pure 模式不应误导为外部签名服务限流: %s", srv.rateLimitDetail())
+	}
+	srv.signMode = "auto"
+	if !strings.Contains(srv.rateLimitDetail(), "unidbg") || !strings.Contains(srv.rateLimitDetail(), "纯算") {
+		t.Fatalf("auto 模式应说明双通道限流状态: %s", srv.rateLimitDetail())
+	}
+	srv.signMode = "unidbg"
+	if !strings.Contains(srv.rateLimitDetail(), "unidbg") {
+		t.Fatalf("unidbg 模式应指明签名服务限流: %s", srv.rateLimitDetail())
+	}
+}
+

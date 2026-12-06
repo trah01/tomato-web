@@ -3,7 +3,10 @@ package pool
 import (
 	"context"
 	"fmt"
+	"time"
 )
+
+const softSlotCooldown = 30 * time.Second
 
 // Acquire 按当前策略获取一个可用设备的不可变会话快照（设备身份 + 内存密钥）。
 func (p *DevicePool) Acquire(ctx context.Context) (*Session, error) {
@@ -22,6 +25,7 @@ func (p *DevicePool) Acquire(ctx context.Context) (*Session, error) {
 		return nil, ErrExhausted
 	}
 
+	nowMs := p.now().UnixMilli()
 	var startIdx int
 	if p.strategy == StrategyRoundRobin {
 		idx := p.nextHealthyFromLocked(p.rrCursor)
@@ -34,7 +38,7 @@ func (p *DevicePool) Acquire(ctx context.Context) (*Session, error) {
 		startIdx = idx
 	} else {
 		slot := p.activeSlotLocked()
-		if slot != nil && slot.Health == SlotHealthy && slot.Device != nil {
+		if slot != nil && slot.Health == SlotHealthy && slot.Device != nil && slot.SoftCooldownUntil <= nowMs {
 			startIdx = p.state.ActiveIndex
 		} else {
 			idx := p.nextHealthyFromLocked(p.state.ActiveIndex)
@@ -151,8 +155,9 @@ func (p *DevicePool) ReportSuccess(deviceID string) {
 	if slot == nil {
 		return
 	}
-	if slot.FailureStreak != 0 || slot.LastSuccessAt == 0 {
+	if slot.FailureStreak != 0 || slot.LastSuccessAt == 0 || slot.SoftCooldownUntil != 0 {
 		slot.FailureStreak = 0
+		slot.SoftCooldownUntil = 0
 		slot.LastSuccessAt = p.now().UnixMilli()
 		_ = p.saveLocked()
 	}
@@ -196,15 +201,30 @@ func (p *DevicePool) ReportFailure(ctx context.Context, failedDeviceID, reason s
 		return RotateResult{Action: ActionAlreadySwitched, Session: sess, Switched: true}, nil
 	}
 
+	nowMs := p.now().UnixMilli()
 	if p.unverified {
+		// 单轮刹车防止同一请求雪崩打穿全池，但同时标记当前故障槽进入软冷却并把游标推进到下一健康槽，避免永久死锁。
+		p.unverified = false
+		slot.contentKey = ""
+		if slot.FailureStreak < failureThreshold-1 {
+			slot.FailureStreak++
+		}
+		slot.LastFailureAt = nowMs
+		slot.SoftCooldownUntil = p.now().Add(softSlotCooldown).UnixMilli()
+		if next := p.nextOtherHealthyLocked(slot.Index); next >= 0 {
+			p.state.ActiveIndex = next
+			p.rrCursor = next
+		}
+		_ = p.saveLocked()
 		p.mu.Unlock()
-		p.log("设备池: 换设备后仍未成功，暂停轮换（%s）", truncateReason(reason))
+		p.log("设备池: 换设备后仍未成功，本轮止损并预切下一健康槽（%s）", truncateReason(reason))
 		return RotateResult{Action: ActionStop}, nil
 	}
 
 	slot.contentKey = ""
 	slot.FailureStreak++
-	slot.LastFailureAt = p.now().UnixMilli()
+	slot.LastFailureAt = nowMs
+	slot.SoftCooldownUntil = p.now().Add(softSlotCooldown).UnixMilli()
 	failedIdx := slot.Index
 	failedID := slotDeviceID(slot)
 
@@ -276,22 +296,36 @@ func (p *DevicePool) nextHealthyFromLocked(startIdx int) int {
 	if n == 0 {
 		return -1
 	}
+	nowMs := p.now().UnixMilli()
+	fallback := -1
 	for offset := 1; offset <= n; offset++ {
 		idx := (startIdx + offset) % n
 		if s := p.state.Slots[idx]; s != nil && s.Health == SlotHealthy && s.Device != nil {
-			return idx
+			if s.SoftCooldownUntil <= nowMs {
+				return idx
+			}
+			if fallback < 0 {
+				fallback = idx
+			}
 		}
 	}
-	return -1
+	return fallback
 }
 
 func (p *DevicePool) nextOtherHealthyLocked(excludeIdx int) int {
 	n := len(p.state.Slots)
+	nowMs := p.now().UnixMilli()
+	fallback := -1
 	for offset := 1; offset < n; offset++ {
 		idx := (excludeIdx + offset) % n
 		if s := p.state.Slots[idx]; s != nil && s.Health == SlotHealthy && s.Device != nil {
-			return idx
+			if s.SoftCooldownUntil <= nowMs {
+				return idx
+			}
+			if fallback < 0 {
+				fallback = idx
+			}
 		}
 	}
-	return -1
+	return fallback
 }

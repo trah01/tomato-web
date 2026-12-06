@@ -12,11 +12,11 @@ import (
 )
 
 const (
-	defaultBatch        = 5
-	defaultDelay        = 800 * time.Millisecond
-	urgentMaxDelay      = 300 * time.Millisecond
-	defaultMaxEntries   = 200
-	failedRetryCooldown = 60 * time.Second
+	defaultBatch        = 15
+	defaultDelay        = 1200 * time.Millisecond
+	urgentMaxDelay      = 250 * time.Millisecond
+	defaultMaxEntries   = 300
+	failedRetryCooldown = 30 * time.Second
 
 	rateLimitInitialCooldown = 30 * time.Second
 	rateLimitMaxCooldown     = 10 * time.Minute
@@ -98,7 +98,7 @@ func New(local *fqapi.Client, decoder interface{ Decode(string) string }, opt Op
 
 func newWithFetcher(fetcher ChapterFetcher, opt Options) *Cache {
 	if opt.Workers <= 0 {
-		opt.Workers = 2
+		opt.Workers = 1
 	}
 	if opt.Delay <= 0 {
 		opt.Delay = defaultDelay
@@ -201,6 +201,11 @@ func (c *Cache) Batch() int {
 
 // Request 请求某一章：已缓存立即返回 ready=true；否则入队由 WaitFor 事件等待。
 func (c *Cache) Request(bookID string, ch web.ChapterMeta) (entry *Entry, ready bool) {
+	return c.RequestWithNeighbors(bookID, ch, nil)
+}
+
+// RequestWithNeighbors 请求目标章并顺带将紧随其后的未缓存章节合并为单次批量请求，杜绝逐章碎请求。
+func (c *Cache) RequestWithNeighbors(bookID string, ch web.ChapterMeta, upcoming []web.ChapterMeta) (entry *Entry, ready bool) {
 	key := ch.ItemID
 	now := c.now()
 
@@ -219,14 +224,33 @@ func (c *Cache) Request(bookID string, ch web.ChapterMeta) (entry *Entry, ready 
 		c.mu.Unlock()
 		return e, false
 	}
-	needQueue := !c.inFlight[key]
-	if needQueue {
+
+	batch := c.batch
+	if batch < 1 {
+		batch = 1
+	}
+	chs := make([]web.ChapterMeta, 0, batch)
+	if !c.inFlight[key] {
 		c.markInFlightLocked(key)
+		chs = append(chs, ch)
+		for _, next := range upcoming {
+			if len(chs) >= batch {
+				break
+			}
+			if next.ItemID == "" || next.ItemID == key || c.inFlight[next.ItemID] {
+				continue
+			}
+			if ne, ok := c.cache[next.ItemID]; ok && ne.Ready {
+				continue
+			}
+			c.markInFlightLocked(next.ItemID)
+			chs = append(chs, next)
+		}
 	}
 	c.mu.Unlock()
 
-	if needQueue {
-		c.enqueue(job{bookID: bookID, chs: []web.ChapterMeta{ch}, urgent: true})
+	if len(chs) > 0 {
+		c.enqueue(job{bookID: bookID, chs: chs, urgent: true})
 	}
 	return e, false
 }

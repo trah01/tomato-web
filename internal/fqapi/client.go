@@ -4,14 +4,12 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -39,12 +37,18 @@ const (
 // APIError 表示上游返回的错误。
 type APIError struct {
 	Status int
+	Code   int
 	Body   string
 	Msg    string
 }
 
 func (e *APIError) Error() string {
 	return fmt.Sprintf("fqapi: %s (status=%d body=%.200s)", e.Msg, e.Status, e.Body)
+}
+
+type cachedBookEntry struct {
+	book      *web.Book
+	expiresAt time.Time
 }
 
 // Client 是番茄 API 客户端，整合签名器、设备池、内容接口与网页端公开接口。
@@ -57,6 +61,9 @@ type Client struct {
 	device *Device
 	key    string
 	pool   *pool.DevicePool
+
+	bookMu    sync.RWMutex
+	bookCache map[string]cachedBookEntry
 }
 
 // Options 用于配置 Client。
@@ -78,10 +85,11 @@ func New(opt Options) *Client {
 	}
 	hc := &http.Client{Timeout: time.Duration(timeout) * time.Second}
 	return &Client{
-		http:   hc,
-		signer: sg,
-		web:    web.NewClient(hc),
-		device: opt.Device,
+		http:      hc,
+		signer:    sg,
+		web:       web.NewClient(hc),
+		device:    opt.Device,
+		bookCache: make(map[string]cachedBookEntry),
 	}
 }
 
@@ -100,6 +108,40 @@ func (c *Client) Close() {
 
 // Web 返回网页端公开数据客户端（首页/榜单/目录/详情/搜索）。
 func (c *Client) Web() *web.Client { return c.web }
+
+// CachedChapters 无阻塞读取内存目录缓存，供单章请求自动合并周围章节做批量拉取。
+func (c *Client) CachedChapters(bookID string) []web.ChapterMeta {
+	if c == nil || bookID == "" {
+		return nil
+	}
+	c.bookMu.RLock()
+	entry, ok := c.bookCache[bookID]
+	c.bookMu.RUnlock()
+	if !ok || entry.book == nil || time.Now().After(entry.expiresAt) {
+		return nil
+	}
+	return entry.book.Chapters
+}
+
+func (c *Client) storeBookCache(bookID string, b *web.Book) {
+	if c == nil || bookID == "" || b == nil || len(b.Chapters) == 0 {
+		return
+	}
+	c.bookMu.Lock()
+	defer c.bookMu.Unlock()
+	if len(c.bookCache) >= maxCachedBooks {
+		now := time.Now()
+		for k, v := range c.bookCache {
+			if now.After(v.expiresAt) {
+				delete(c.bookCache, k)
+			}
+		}
+		if len(c.bookCache) >= maxCachedBooks {
+			clear(c.bookCache)
+		}
+	}
+	c.bookCache[bookID] = cachedBookEntry{book: b, expiresAt: time.Now().Add(bookCacheTTL)}
+}
 
 // Signer 返回当前使用的签名器。
 func (c *Client) Signer() signer.Signer {
@@ -282,104 +324,16 @@ func (c *Client) EnsureKey(ctx context.Context) error {
 	return nil
 }
 
-// ---- 批量取章（原子携带设备与密钥，杜绝轮换错配） ----
-
-// BatchFullDecrypted 使用同一设备会话快照拉取并解密多章正文，命中风控自动切换重试。
-func (c *Client) BatchFullDecrypted(ctx context.Context, itemIDs []string, bookID string) (map[string]string, error) {
-	if bookID == "" {
-		bookID = "0"
-	}
-	var out map[string]string
-	err := c.withDeviceSession(ctx, 3, func(sess *pool.Session) error {
-		ciphers, err := c.batchFullOnce(ctx, sess, itemIDs, bookID)
-		if err != nil {
-			return err
-		}
-		decoded := make(map[string]string, len(ciphers))
-		for id, enc := range ciphers {
-			if enc == "" {
-				continue
-			}
-			plain, derr := DecryptChapter(enc, sess.ContentKey)
-			if derr != nil || strings.TrimSpace(plain) == "" {
-				continue
-			}
-			decoded[id] = plain
-		}
-		if len(decoded) == 0 {
-			return &APIError{Status: http.StatusOK, Msg: "批量接口未返回可解密正文"}
-		}
-		out = decoded
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *Client) batchFullOnce(ctx context.Context, sess *pool.Session, itemIDs []string, bookID string) (map[string]string, error) {
-	dev := deviceFromState(&sess.Device)
-	if dev == nil {
-		return nil, errors.New("设备未注册")
-	}
-	q := url.Values{}
-	q.Set("aid", aid)
-	q.Set("app_name", appName)
-	q.Set("channel", "0")
-	q.Set("device_platform", devicePlatform)
-	q.Set("device_id", dev.DeviceID)
-	q.Set("device_type", "Honor10")
-	q.Set("os_version", "0")
-	q.Set("version_code", "66.9")
-	q.Set("book_id", bookID)
-	q.Set("item_ids", strings.Join(itemIDs, ","))
-	q.Set("novel_text_type", "1")
-	q.Set("req_type", "1")
-
-	target := baseAPI + "/reading/reader/batch_full/v?" + q.Encode()
-	hdr := map[string]string{
-		"User-Agent":      appReadUA,
-		"Accept-Encoding": "gzip",
-	}
-	for k, v := range c.signForURL(ctx, target, q, "", nil) {
-		hdr[k] = v
-	}
-
-	raw, status, err := c.doRaw(ctx, http.MethodGet, target, hdr, nil)
-	if err != nil {
-		return nil, err
-	}
-	if status >= 400 {
-		return nil, &APIError{Status: status, Body: string(raw), Msg: "批量接口返回错误"}
-	}
-	if len(raw) == 0 {
-		return nil, &APIError{Status: status, Msg: "网关返回空响应（签名未通过风控）"}
-	}
-
-	var jr struct {
-		Code int `json:"code"`
-		Data map[string]struct {
-			Content string `json:"content"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(raw, &jr); err != nil {
-		return nil, &APIError{Status: status, Body: string(raw), Msg: "响应解析失败"}
-	}
-	if jr.Code != 0 {
-		return nil, &APIError{Status: status, Body: string(raw), Msg: fmt.Sprintf("业务错误 code=%d", jr.Code)}
-	}
-	out := make(map[string]string, len(jr.Data))
-	for id, v := range jr.Data {
-		out[id] = v.Content
-	}
-	return out, nil
-}
-
 // ---- 公共 HTTP / 签名辅助 ----
 
+func (c *Client) signRequest(ctx context.Context, target string, q url.Values, hdr map[string]string, body []byte) {
+	for k, v := range signer.SignRequestWithHeaders(ctx, c.Signer(), target, q, hdr, body) {
+		hdr[k] = v
+	}
+}
+
 func (c *Client) signForURL(ctx context.Context, target string, q url.Values, cookie string, body []byte) map[string]string {
-	return signer.SignURL(ctx, c.Signer(), target, q, cookie, body)
+	return signer.SignURLWithOptions(ctx, c.Signer(), target, q, cookie, body, true)
 }
 
 func (c *Client) signForURLWithGorgon(ctx context.Context, target string, q url.Values, cookie string, body []byte) map[string]string {

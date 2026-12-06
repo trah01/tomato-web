@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/local/fanqieweb/internal/fqapi"
+	"github.com/local/fanqieweb/internal/fqapi/codec"
 	"github.com/local/fanqieweb/internal/fqapi/web"
 	"github.com/local/fanqieweb/internal/resilience"
 )
@@ -88,7 +89,7 @@ func (c *Cache) process(j job) {
 		cancel()
 
 		if err != nil {
-			if fqapi.IsRateLimited(err) {
+			if fqapi.ShouldGlobalCooldown(err) {
 				c.coolDown()
 			} else {
 				c.logger("✗ 批量取章失败（%d 章）: %v", len(todo), err)
@@ -102,7 +103,42 @@ func (c *Cache) process(j job) {
 				pending = append(pending, ch)
 			}
 		}
-		todo = pending
+		if len(pending) == 0 {
+			return
+		}
+		if !j.urgent {
+			// 后台批量预取失败严禁拆成逐章请求风暴，直接标记失败唤醒等待者。
+			reason := "后台批量预取未返回正文"
+			if err != nil {
+				reason = err.Error()
+			}
+			for _, ch := range pending {
+				c.markFailed(ch.ItemID, reason)
+			}
+			return
+		}
+		// 前台合并批量请求若缺失首章（如免费章需走网页兜底），仅对首章做 1 次单章补救，顺带预取的尾章直接释放。
+		primaryID := j.chs[0].ItemID
+		var primary *web.ChapterMeta
+		tail := make([]web.ChapterMeta, 0, len(pending))
+		for i := range pending {
+			if pending[i].ItemID == primaryID && primary == nil {
+				primary = &pending[i]
+			} else {
+				tail = append(tail, pending[i])
+			}
+		}
+		if len(tail) > 0 {
+			c.release(tail)
+		}
+		if primary == nil {
+			return
+		}
+		if err != nil && fqapi.IsRateLimited(err) {
+			c.markFailed(primary.ItemID, err.Error())
+			return
+		}
+		todo = []web.ChapterMeta{*primary}
 	}
 
 	for _, ch := range todo {
@@ -131,7 +167,7 @@ func (c *Cache) fetchSingle(bookID string, ch web.ChapterMeta, urgent bool) {
 }
 
 func (c *Cache) finish(bookID string, ch web.ChapterMeta, content, source string, err error) {
-	if err != nil && fqapi.IsRateLimited(err) {
+	if err != nil && fqapi.ShouldGlobalCooldown(err) {
 		c.coolDown()
 	}
 	if err == nil {
@@ -223,6 +259,9 @@ func (c *Cache) waitTurn(urgent bool) bool {
 			wait = urgentMaxDelay
 		}
 	}
+	if !urgent && step >= 200*time.Millisecond {
+		step += time.Duration(codec.RandInt(350)) * time.Millisecond
+	}
 	slotEnd := now.Add(wait).Add(step)
 	if slotEnd.After(c.nextTurn) {
 		c.nextTurn = slotEnd
@@ -246,7 +285,7 @@ func (c *Cache) coolDown() {
 		c.cooldownUntil = until
 	}
 	c.mu.Unlock()
-	c.logger("⚠ 番茄签名命中风控，取章暂停 %s", dur)
+	c.logger("⚠ 命中全池/IP 级风控限流，取章暂停 %s", dur)
 }
 
 func (c *Cache) touchLocked(key string) {

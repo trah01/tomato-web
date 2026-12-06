@@ -9,14 +9,14 @@
 # 环境变量：
 #   FQ_PORT          监听端口（默认 8080）
 #   FQ_FONT_MAP      字体映射表路径（默认 data/font_map.json）
-#   PREFETCH_WINDOW  后台预取前后章数（默认 3）
-#   PREFETCH_BATCH   单次批量请求最多几章（默认 5）
+#   PREFETCH_WINDOW  后台预取前后章数（默认 5）
+#   PREFETCH_BATCH   单次批量请求最多几章（默认 15）
 #   FQ_DEVICE_POOL   设备池保存路径（默认 data/device_pool.json）
 #   FQ_POOL_SIZE     设备池槽位数（默认 5，最大 20）
 #   FQ_SIGN_SERVICE  unidbg 签名服务地址（默认空，只用纯算；如 http://127.0.0.1:9999）
 #   FQ_NOVEL_SERVICE unidbg 正文服务地址（默认复用 FQ_SIGN_SERVICE）
 #   DEVICE_FILE      旧版单设备身份路径（仅用于迁移）
-#   PREFETCH_DELAY   预取每章间隔毫秒（默认 800）
+#   PREFETCH_DELAY   预取每批最小间隔毫秒（默认 1200）
 
 set -uo pipefail
 
@@ -71,10 +71,10 @@ info "启动服务…"
 nohup "$ROOT/server" \
     -addr ":${GO_PORT}" \
     -font-map "${FQ_FONT_MAP:-data/font_map.json}" \
-    -prefetch-window "${PREFETCH_WINDOW:-3}" \
-    -prefetch-delay-ms "${PREFETCH_DELAY:-800}" \
-    -prefetch-batch "${PREFETCH_BATCH:-5}" \
-    -prefetch-workers "${PREFETCH_WORKERS:-2}" \
+    -prefetch-window "${PREFETCH_WINDOW:-5}" \
+    -prefetch-delay-ms "${PREFETCH_DELAY:-1200}" \
+    -prefetch-batch "${PREFETCH_BATCH:-15}" \
+    -prefetch-workers "${PREFETCH_WORKERS:-1}" \
     -device-pool "${FQ_DEVICE_POOL:-data/device_pool.json}" \
     -pool-size "${FQ_POOL_SIZE:-5}" \
     -sign-service "${FQ_SIGN_SERVICE:-}" \

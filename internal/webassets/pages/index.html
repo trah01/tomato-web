@@ -642,7 +642,10 @@
 </aside>
 
 <script src="/reader-font.js"></script>
+<script src="/reader-window-icons.js"></script>
+<script src="/reader-window-data.js"></script>
 <script src="/reader-document.js"></script>
+<script src="/reader-editor.js"></script>
 <script>
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
@@ -900,7 +903,7 @@ $("#rail-toc").onclick = () => openDrawer(true);
 $("#btn-drawer-close").onclick = () => openDrawer(false);
 $("#drawer-mask").onclick = () => openDrawer(false);
 document.addEventListener("keydown", e => {
-  if (e.key !== "Escape") return;
+  if (e.key !== "Escape" || e.defaultPrevented) return;
   if (document.fullscreenElement) {
     e.preventDefault();
     fullscreenButton.click();
@@ -1070,6 +1073,7 @@ async function loadBook(bookId, chapterId = "") {
       return;
     }
     renderToc();
+    if (typeof notifyWindowThemeChapterChange === "function") notifyWindowThemeChapterChange();
     let resume = state.chapters.findIndex(c => String(c.itemId) === chapterId);
     if (resume < 0) resume = localResumeChapter(bookId);
     if (resume < 0) resume = await resolveResumeChapter(bookId);
@@ -1271,11 +1275,11 @@ async function renderCurrentChapter() {
     scrollArea.scrollTop = 0;
     setBar(false);
     recordChapter(i);
-    // 先把后 5 章与前 1 章合并提交到后台批量队列，再让滚动模式挂载后续章节，避免拆成逐章慢请求。
-    await warmAround(i, 5, 1);
+    // 服务端取当前章时已自动合并后续批量章节，此处仅按阅读方向补齐预取窗口并挂载下一章。
+    warmChapters(i + 1, 12);
     if (version !== state.renderVersion) return;
     if (prefs.mode === "scroll" && state.autoNext) {
-      loadNextIntoScroll(2);
+      loadNextIntoScroll(1);
     }
   } catch (e) {
     if (version !== state.renderVersion) return;
@@ -1299,7 +1303,11 @@ async function appendNextChapter(version) {
     state.blocks.push(block);
     state.renderedTo = next;
     state.atEnd = next >= state.chapters.length - 1;
-    warmChapters(next + 1, 5);
+    if (typeof notifyWindowThemeChapterChange === "function") notifyWindowThemeChapterChange();
+    // 低水位批量续取：每顺读 5 章触发一次后 12 章合并预取，避免每滚一章就发请求。
+    if ((next - state.idx) % 5 === 0) {
+      warmChapters(next + 1, 12);
+    }
     return true;
   } catch (e) {
     if (version !== state.renderVersion) return false;
@@ -1660,6 +1668,7 @@ function renderAccountBadge() {
     btn.classList.remove("on");
     btn.title = "登录番茄账号，同步书架与阅读进度";
   }
+  if (typeof syncDocumentTheme === "function") syncDocumentTheme();
 }
 
 // 上报当前章节到番茄云端（未登录或失败时静默）
@@ -1717,6 +1726,7 @@ function recordChapter(i) {
   progress.hidden = !prefs.showProgress;
   updateReaderURL(state.chapters[i].itemId);
   markTocActive(i);
+  if (typeof notifyWindowThemeChapterChange === "function") notifyWindowThemeChapterChange();
   saveLastChapter();
   syncProgress(i);
 }

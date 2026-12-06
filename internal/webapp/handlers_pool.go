@@ -87,13 +87,19 @@ func (s *App) syncDeviceToNovel(n *fqapi.NovelService, st *pool.DeviceState) {
 	if n == nil || st == nil || st.DeviceID == "" {
 		return
 	}
+	payload := fqapi.SignerDeviceFromState(st)
+	if s.pool != nil {
+		if sess := s.pool.ActiveSession(); sess != nil && sess.Device.DeviceID == st.DeviceID && sess.ContentKey != "" {
+			payload = fqapi.SignerDeviceFromSession(sess)
+		}
+	}
 	parent := s.rootCtx
 	if parent == nil {
 		parent = context.Background()
 	}
 	syncCtx, cancel := context.WithTimeout(parent, 15*time.Second)
 	defer cancel()
-	if err := n.UpdateDevice(syncCtx, fqapi.SignerDeviceFromState(st)); err != nil {
+	if err := n.UpdateDevice(syncCtx, payload); err != nil {
 		s.logger.Printf("同步设备到签名服务失败: %v", err)
 		return
 	}

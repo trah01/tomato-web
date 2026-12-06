@@ -38,7 +38,7 @@ func (c *Client) FetchContentFullMget(ctx context.Context, bookID string, itemID
 		return nil, errors.New("full/mget 缺少 bookId 或 itemIds")
 	}
 	var out map[string]string
-	err := c.withDeviceSession(ctx, 3, func(sess *pool.Session) error {
+	err := c.withDeviceSession(ctx, 2, func(sess *pool.Session) error {
 		m, err := c.fetchFullMgetOnce(ctx, sess, bookID, itemIDs)
 		if err == nil {
 			out = m
@@ -52,6 +52,10 @@ func (c *Client) FetchContentFullMget(ctx context.Context, bookID string, itemID
 }
 
 func (c *Client) fetchFullMgetOnce(ctx context.Context, sess *pool.Session, bookID string, itemIDs []string) (map[string]string, error) {
+	dev := deviceFromState(&sess.Device)
+	if dev == nil {
+		return nil, errors.New("设备未注册")
+	}
 	cm, err := codec.NewCMHandshake()
 	if err != nil {
 		return nil, err
@@ -70,21 +74,18 @@ func (c *Client) fetchFullMgetOnce(ctx context.Context, sess *pool.Session, book
 	}
 
 	q := url.Values{
-		"aid": {"3040"}, "app_name": {appName}, "channel": {"0"},
-		"device_id": {sess.Device.DeviceID}, "device_platform": {devicePlatform},
-		"device_type": {"UGFFI55"}, "iid": {sess.Device.InstallID},
-		"os_version": {"0"}, "version_code": {"58932"}, "version_name": {"5.8.9.32"},
+		"aid": {"3040"}, "app_name": {appName}, "channel": {cnChannel},
+		"device_id": {dev.DeviceID}, "device_platform": {devicePlatform},
+		"device_type": {firstNonEmpty(dev.Model, "MI 12")}, "device_brand": {firstNonEmpty(dev.Brand, "Xiaomi")},
+		"iid": {dev.InstallID}, "os_version": {firstNonEmpty(dev.OSVersion, "12")},
+		"version_code": {"58932"}, "version_name": {"5.8.9.32"},
+		"_rticket": {formatInt64(time.Now().UnixMilli())},
 	}
 
 	target := fullMgetURL + "?" + q.Encode()
-	hdr := map[string]string{
-		"User-Agent":      appReadUA,
-		"Content-Type":    "application/json; charset=utf-8",
-		"Accept-Encoding": "gzip",
-	}
-	for k, v := range c.signForURL(ctx, target, q, "", body) {
-		hdr[k] = v
-	}
+	hdr := dev.ReaderHeaders()
+	hdr["Content-Type"] = "application/json; charset=utf-8"
+	c.signRequest(ctx, target, q, hdr, body)
 
 	raw, status, err := c.doRaw(ctx, http.MethodPost, target, hdr, body)
 	if err != nil {
@@ -98,8 +99,9 @@ func (c *Client) fetchFullMgetOnce(ctx context.Context, sess *pool.Session, book
 	}
 
 	var root struct {
-		Code int `json:"code"`
-		Data struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Data    struct {
 			ItemInfos json.RawMessage `json:"item_infos"`
 		} `json:"data"`
 	}
@@ -107,7 +109,12 @@ func (c *Client) fetchFullMgetOnce(ctx context.Context, sess *pool.Session, book
 		return nil, &APIError{Status: status, Body: string(raw), Msg: "full/mget 响应解析失败"}
 	}
 	if root.Code != 0 {
-		return nil, &APIError{Status: status, Body: string(raw), Msg: fmt.Sprintf("full/mget 业务错误 code=%d", root.Code)}
+		return nil, &APIError{
+			Status: status,
+			Code:   root.Code,
+			Body:   string(raw),
+			Msg:    fmt.Sprintf("full/mget 业务错误 code=%d %s", root.Code, root.Message),
+		}
 	}
 
 	type mgetItem struct {
@@ -138,24 +145,23 @@ func (c *Client) fetchFullMgetOnce(ctx context.Context, sess *pool.Session, book
 		}
 	}
 	if len(out) == 0 {
-		return nil, errors.New("full/mget 未返回可解密正文")
+		return nil, &APIError{Status: status, Body: "", Msg: "full/mget 未返回可解密正文"}
 	}
 	return out, nil
 }
 
 // ActivatePremium 给指定设备挂 30 天阅读权益（可选步骤，失败可忽略）。
 func (c *Client) ActivatePremium(ctx context.Context, st *pool.DeviceState) (int64, error) {
-	if st == nil || st.DeviceID == "" {
+	dev := deviceFromState(st)
+	if dev == nil {
 		return 0, fmt.Errorf("设备未注册")
 	}
-	q := url.Values{
-		"aid": {aid}, "app_name": {appName}, "channel": {"0"},
-		"device_id": {st.DeviceID}, "device_platform": {devicePlatform},
-		"device_type": {firstNonEmpty(st.Model, "MI 12")}, "iid": {st.InstallID},
-		"os_version": {"0"}, "version_code": {privilegeVersionCode},
-		"version_name": {privilegeVersionName}, "manifest_version_code": {privilegeVersionCode},
-		"update_version_code": {privilegeVersionCode},
-	}
+	q := dev.ReaderQuery(map[string]string{
+		"version_code":          privilegeVersionCode,
+		"version_name":          privilegeVersionName,
+		"manifest_version_code": privilegeVersionCode,
+		"update_version_code":   privilegeVersionCode,
+	})
 
 	payload := fmt.Sprintf(
 		`{"add_count_daily":0,"amount":%d,"privilege_id":%s,"from":8,"unique_key":"%d"}`,
@@ -163,14 +169,9 @@ func (c *Client) ActivatePremium(ctx context.Context, st *pool.DeviceState) (int
 	)
 
 	target := privilegeAddURL + "?" + q.Encode()
-	hdr := map[string]string{
-		"User-Agent":      appReadUA,
-		"Accept-Encoding": "gzip",
-		"Content-Type":    "application/json; charset=utf-8",
-	}
-	for k, v := range c.signForURL(ctx, target, q, "", []byte(payload)) {
-		hdr[k] = v
-	}
+	hdr := dev.ReaderHeaders()
+	hdr["Content-Type"] = "application/json; charset=utf-8"
+	c.signRequest(ctx, target, q, hdr, []byte(payload))
 
 	raw, status, err := c.doRaw(ctx, http.MethodPost, target, hdr, []byte(payload))
 	if err != nil {

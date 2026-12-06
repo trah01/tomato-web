@@ -38,9 +38,19 @@ type RawQuerySigner interface {
 	SignRawQuery(rawQuery string, body []byte, withGorgon bool) map[string]string
 }
 
+// HeaderSigner 按实际发出的完整 HTTP 请求头生成签名，避免远程签发头与真实请求头错配。
+type HeaderSigner interface {
+	SignRequest(ctx context.Context, target string, headers map[string]string, body []byte) map[string]string
+}
+
 // MD5Hex 返回小写十六进制 MD5，用于 x-ss-stub 请求头。
 func MD5Hex(s string) string {
-	sum := md5.Sum([]byte(s)) // pi-lens-ignore: go-weak-hash -- 上游协议规定用 MD5 作请求体摘要
+	return MD5HexBytes([]byte(s))
+}
+
+// MD5HexBytes 返回字节切片的小写十六进制 MD5。
+func MD5HexBytes(b []byte) string {
+	sum := md5.Sum(b) // pi-lens-ignore: go-weak-hash -- 上游协议规定用 MD5 作请求体摘要
 	return hex.EncodeToString(sum[:])
 }
 
@@ -101,15 +111,21 @@ func (p *PureSigner) signRaw(rawQuery string, body []byte, withGorgon bool) map[
 	}
 
 	deviceID := ""
+	installID := ""
 	if rawQuery != "" {
 		if q, err := url.ParseQuery(rawQuery); err == nil {
 			deviceID = q.Get("device_id")
+			installID = q.Get("iid")
+			if installID == "" {
+				installID = q.Get("install_id")
+			}
 		}
 	}
 
 	out := map[string]string{
 		"x-ss-req-ticket": strconv.FormatInt(ts*1000, 10),
 		"x-khronos":       strconv.FormatInt(ts, 10),
+		"x-gorgon":        fqsign.Gorgon(rawQuery, ts),
 		"x-ladon":         fqsign.LadonEncrypt(ts, lc, aid, randomBytes(4)),
 		"x-argus": fqsign.Argus(fqsign.ArgusOptions{
 			QueryString: rawQuery,
@@ -118,16 +134,35 @@ func (p *PureSigner) signRaw(rawQuery string, body []byte, withGorgon bool) map[
 			AID:         aid,
 			LicenseID:   lc,
 			DeviceID:    deviceID,
+			InstallID:   installID,
 			RandField:   randomInt32(),
 		}),
 	}
 	if stub != "" {
 		out["x-ss-stub"] = stub
 	}
-	if withGorgon {
-		out["x-gorgon"] = fqsign.Gorgon(rawQuery, ts)
-	}
+	_ = withGorgon
 	return out
+}
+
+// SignRequestWithHeaders 按实际发出的请求头签名：远程 unidbg 透传真实 UA/Cookie，纯算回退自动按原始查询串补齐四件套。
+func SignRequestWithHeaders(ctx context.Context, sg Signer, target string, q url.Values, headers map[string]string, body []byte) map[string]string {
+	if sg == nil {
+		return nil
+	}
+	if hs, ok := sg.(HeaderSigner); ok {
+		if h := hs.SignRequest(ctx, target, headers, body); len(h) > 0 {
+			return h
+		}
+	}
+	cookie := ""
+	for k, v := range headers {
+		if len(k) == 6 && (k == "Cookie" || k == "cookie") {
+			cookie = v
+			break
+		}
+	}
+	return SignURLWithOptions(ctx, sg, target, q, cookie, body, true)
 }
 
 // SignURL 统一签名入口：优先按完整 URL 送远程签名，失败或纯算时精确按原始查询串签名。

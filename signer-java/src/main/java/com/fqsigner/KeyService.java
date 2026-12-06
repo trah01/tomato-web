@@ -62,6 +62,25 @@ public class KeyService {
         fetchedAt = 0;
     }
 
+    /** 直接复用上层设备池已激活的内容密钥，避免同一设备在毫秒内重复请求 registerkey 触发风控。 */
+    public synchronized void setContentKey(String hexKey) {
+        if (hexKey == null) {
+            return;
+        }
+        String clean = hexKey.trim().toLowerCase();
+        if (clean.length() != 32) {
+            return;
+        }
+        for (int i = 0; i < clean.length(); i++) {
+            char c = clean.charAt(i);
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+                return;
+            }
+        }
+        this.contentKeyHex = clean;
+        this.fetchedAt = System.currentTimeMillis();
+    }
+
     private String fetchKey() throws Exception {
         // 1. 构造 content = base64(iv || AES(mainKey, deviceId||0))
         String content = newRegisterKeyContent(cfg.getDeviceId(), "0");

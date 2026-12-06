@@ -12,6 +12,7 @@ import (
 
 	"github.com/local/fanqieweb/internal/fqapi/codec"
 	"github.com/local/fanqieweb/internal/fqapi/pool"
+	"github.com/local/fanqieweb/internal/fqapi/signer"
 	"github.com/local/fanqieweb/internal/resilience"
 )
 
@@ -101,10 +102,47 @@ func (c *Client) acquireSession(ctx context.Context, p *pool.DevicePool) (*pool.
 	}, nil
 }
 
-// FetchContentPure 取单章正文（纯算通道，自动设备轮询与异常切换）。
+// BatchFullDecrypted 使用同一设备会话快照拉取并解密多章正文，命中风控自动切换重试。
+func (c *Client) BatchFullDecrypted(ctx context.Context, itemIDs []string, bookID string) (map[string]string, error) {
+	if len(itemIDs) == 0 {
+		return map[string]string{}, nil
+	}
+	if bookID == "" {
+		bookID = "0"
+	}
+	var out map[string]string
+	err := c.withDeviceSession(ctx, 2, func(sess *pool.Session) error {
+		ciphers, err := c.batchFullOnce(ctx, sess, itemIDs, bookID)
+		if err != nil {
+			return err
+		}
+		decoded := make(map[string]string, len(ciphers))
+		for id, enc := range ciphers {
+			if enc == "" {
+				continue
+			}
+			plain, derr := DecryptChapter(enc, sess.ContentKey)
+			if derr != nil || strings.TrimSpace(plain) == "" {
+				continue
+			}
+			decoded[id] = plain
+		}
+		if len(decoded) == 0 {
+			return &APIError{Status: http.StatusOK, Body: "", Msg: "批量接口未返回可解密正文"}
+		}
+		out = decoded
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// FetchContentPure 取单章正文（优先走统一指纹 batch_full，风控时立即换设备而非原地重打）。
 func (c *Client) FetchContentPure(ctx context.Context, bookID, itemID string) (string, error) {
 	var plain string
-	err := c.withDeviceSession(ctx, 3, func(sess *pool.Session) error {
+	err := c.withDeviceSession(ctx, 2, func(sess *pool.Session) error {
 		p, err := c.fetchContentPureOnce(ctx, sess, bookID, itemID)
 		if err == nil {
 			plain = p
@@ -118,115 +156,140 @@ func (c *Client) FetchContentPure(ctx context.Context, bookID, itemID string) (s
 }
 
 func (c *Client) fetchContentPureOnce(ctx context.Context, sess *pool.Session, bookID, itemID string) (string, error) {
-	dev := deviceFromState(&sess.Device)
-	if dev == nil || sess.ContentKey == "" {
+	if sess == nil || sess.Device.DeviceID == "" || sess.ContentKey == "" {
 		return "", errors.New("设备或内容密钥未就绪")
 	}
-
-	raw, err := c.pureGet(ctx, pureContentURL(dev.DeviceID, itemID))
+	if bookID == "" {
+		bookID = "0"
+	}
+	ciphers, err := c.batchFullOnce(ctx, sess, []string{itemID}, bookID)
 	if err == nil {
-		if enc := contentField(raw, ""); enc != "" {
+		if enc := ciphers[itemID]; enc != "" {
 			if plain, derr := DecryptChapter(enc, sess.ContentKey); derr == nil && strings.TrimSpace(plain) != "" {
 				return plain, nil
 			}
 		}
+	} else if ShouldRotateDevice(err) {
+		return "", err
 	}
-	firstErr := err
 
-	raw2, err2 := c.pureGet(ctx, pureBatchContentURL(dev.DeviceID, bookID, itemID))
+	enc, err2 := c.fullSingleOnce(ctx, sess, itemID)
 	if err2 != nil {
-		if firstErr != nil {
-			return "", fmt.Errorf("单章: %w / 批量: %w", firstErr, err2)
+		if err != nil {
+			return "", fmt.Errorf("批量: %w / 单章: %w", err, err2)
 		}
 		return "", err2
 	}
-	if enc := contentField(raw2, itemID); enc != "" {
-		if plain, derr := DecryptChapter(enc, sess.ContentKey); derr == nil && strings.TrimSpace(plain) != "" {
-			return plain, nil
-		}
+	plain, derr := DecryptChapter(enc, sess.ContentKey)
+	if derr != nil || strings.TrimSpace(plain) == "" {
+		return "", &APIError{Status: http.StatusOK, Body: "", Msg: "纯算通道未返回可解密正文"}
 	}
-	if firstErr != nil {
-		return "", fmt.Errorf("纯算通道无正文: %w", firstErr)
-	}
-	return "", errors.New("纯算通道返回空正文")
+	return plain, nil
 }
 
-func pureContentURL(deviceID, itemID string) string {
-	q := url.Values{
-		"aid": {aid}, "app_name": {appName}, "channel": {"0"},
-		"device_platform": {devicePlatform}, "device_id": {deviceID},
-		"device_type": {"Honor10"}, "item_id": {itemID},
-		"os_version": {"0"}, "version_code": {"66.9"},
+func (c *Client) batchFullOnce(ctx context.Context, sess *pool.Session, itemIDs []string, bookID string) (map[string]string, error) {
+	dev := deviceFromState(&sess.Device)
+	if dev == nil {
+		return nil, errors.New("设备未注册")
 	}
-	return pureFullURL + "?" + q.Encode()
-}
-
-func pureBatchContentURL(deviceID, bookID, itemIDs string) string {
-	if bookID == "" {
-		bookID = "0"
-	}
-	q := url.Values{
-		"aid": {aid}, "app_name": {appName}, "channel": {"0"},
-		"device_platform": {devicePlatform}, "device_id": {deviceID},
-		"device_type": {"Honor10"}, "os_version": {"0"}, "version_code": {"66.9"},
-		"book_id": {bookID}, "item_ids": {itemIDs}, "novel_text_type": {"1"}, "req_type": {"1"},
-	}
-	return pureBatchURL + "?" + q.Encode()
-}
-
-func (c *Client) pureGet(ctx context.Context, target string) ([]byte, error) {
-	u, err := url.Parse(target)
-	if err != nil {
-		return nil, err
-	}
-	q, _ := url.ParseQuery(u.RawQuery)
-	sig := c.signForURL(ctx, target, q, "", nil)
-
-	hdr := map[string]string{
-		"User-Agent":      appReadUA,
-		"Accept-Encoding": "gzip",
-	}
-	for k, v := range sig {
-		hdr[k] = v
-	}
+	q := dev.ReaderQuery(map[string]string{
+		"book_id":         bookID,
+		"item_ids":        strings.Join(itemIDs, ","),
+		"novel_text_type": "1",
+		"req_type":        "1",
+		"key_register_ts": "0",
+	})
+	target := pureBatchURL + "?" + q.Encode()
+	hdr := dev.ReaderHeaders()
+	c.signRequest(ctx, target, q, hdr, nil)
 
 	raw, status, err := c.doRaw(ctx, http.MethodGet, target, hdr, nil)
 	if err != nil {
 		return nil, err
 	}
 	if status >= 400 {
-		return nil, &APIError{Status: status, Body: string(raw), Msg: "内容接口返回错误"}
+		return nil, &APIError{Status: status, Body: string(raw), Msg: "批量接口返回错误"}
 	}
 	if len(raw) == 0 {
-		return nil, &APIError{Status: status, Msg: "网关返回空响应（签名可能未通过风控）"}
+		return nil, &APIError{Status: status, Msg: "网关返回空响应（签名未通过风控）"}
 	}
-	return raw, nil
+
+	var jr struct {
+		Code    int             `json:"code"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &jr); err != nil {
+		return nil, &APIError{Status: status, Body: string(raw), Msg: "响应解析失败"}
+	}
+	if jr.Code != 0 {
+		return nil, &APIError{
+			Status: status,
+			Code:   jr.Code,
+			Body:   string(raw),
+			Msg:    fmt.Sprintf("业务错误 code=%d %s", jr.Code, jr.Message),
+		}
+	}
+	var byID map[string]struct {
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(jr.Data, &byID); err != nil {
+		return nil, &APIError{Status: status, Body: string(raw), Msg: "批量正文结构解析失败"}
+	}
+	out := make(map[string]string, len(byID))
+	for id, v := range byID {
+		if v.Content != "" {
+			out[id] = v.Content
+		}
+	}
+	if len(out) == 0 {
+		return nil, &APIError{Status: status, Body: "", Msg: "批量接口返回空正文（可能命中风控）"}
+	}
+	return out, nil
 }
 
-func contentField(raw []byte, itemID string) string {
-	var root struct {
-		Code int             `json:"code"`
-		Data json.RawMessage `json:"data"`
+func (c *Client) fullSingleOnce(ctx context.Context, sess *pool.Session, itemID string) (string, error) {
+	dev := deviceFromState(&sess.Device)
+	if dev == nil {
+		return "", errors.New("设备未注册")
 	}
-	if err := json.Unmarshal(raw, &root); err != nil {
-		return ""
+	q := dev.ReaderQuery(map[string]string{"item_id": itemID})
+	target := pureFullURL + "?" + q.Encode()
+	hdr := dev.ReaderHeaders()
+	c.signRequest(ctx, target, q, hdr, nil)
+
+	raw, status, err := c.doRaw(ctx, http.MethodGet, target, hdr, nil)
+	if err != nil {
+		return "", err
 	}
-	if itemID == "" {
-		var d struct {
+	if status >= 400 {
+		return "", &APIError{Status: status, Body: string(raw), Msg: "单章接口返回错误"}
+	}
+	if len(raw) == 0 {
+		return "", &APIError{Status: status, Msg: "网关返回空响应（签名可能未通过风控）"}
+	}
+	var jr struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Data    struct {
 			Content string `json:"content"`
-		}
-		if err := json.Unmarshal(root.Data, &d); err != nil {
-			return ""
-		}
-		return d.Content
+		} `json:"data"`
 	}
-	m := map[string]struct {
-		Content string `json:"content"`
-	}{}
-	if err := json.Unmarshal(root.Data, &m); err != nil {
-		return ""
+	if err := json.Unmarshal(raw, &jr); err != nil {
+		return "", &APIError{Status: status, Body: string(raw), Msg: "单章响应解析失败"}
 	}
-	return m[itemID].Content
+	if jr.Code != 0 {
+		return "", &APIError{
+			Status: status,
+			Code:   jr.Code,
+			Body:   string(raw),
+			Msg:    fmt.Sprintf("单章业务错误 code=%d %s", jr.Code, jr.Message),
+		}
+	}
+	if jr.Data.Content == "" {
+		return "", &APIError{Status: status, Body: "", Msg: "单章接口返回空密文"}
+	}
+	return jr.Data.Content, nil
 }
 
 func (c *Client) keyForDevice(ctx context.Context, dev *Device) (string, error) {
@@ -236,7 +299,6 @@ func (c *Client) keyForDevice(ctx context.Context, dev *Device) (string, error) 
 	return c.registerKeyLegacyFor(ctx, dev)
 }
 
-// registerKeyPureFor 对齐 tomato-supermarket：gzip 压缩 {"content":"..."} + x-gorgon 签名。
 func (c *Client) registerKeyPureFor(ctx context.Context, dev *Device) (string, error) {
 	if dev == nil || dev.DeviceID == "" {
 		return "", errors.New("设备未注册")
@@ -254,24 +316,15 @@ func (c *Client) registerKeyPureFor(ctx context.Context, dev *Device) (string, e
 		return "", err
 	}
 
-	q := url.Values{
-		"aid": {aid}, "app_name": {appName}, "channel": {"0"},
-		"device_id": {dev.DeviceID}, "device_platform": {devicePlatform},
-		"iid": {dev.InstallID}, "os_version": {"0"},
-		"version_code": {"6.1.5.32"}, "version_name": {"6.1.5.32"},
-	}
-
+	q := dev.ReaderQuery(nil)
 	target := keyURL + "?" + q.Encode()
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
-		hdr := map[string]string{
-			"User-Agent":       appReadUA,
-			"Content-Encoding": "gzip",
-			"Accept-Encoding":  "gzip",
-		}
-		for k, v := range c.signForURLWithGorgon(ctx, target, q, "", compressed) {
-			hdr[k] = v
-		}
+		hdr := dev.ReaderHeaders()
+		hdr["Content-Type"] = "application/json; charset=utf-8"
+		hdr["Content-Encoding"] = "gzip"
+		c.signRequest(ctx, target, q, hdr, compressed)
+
 		raw, status, err := c.doRaw(ctx, http.MethodPost, target, hdr, compressed)
 		if err != nil {
 			lastErr = err
@@ -296,4 +349,41 @@ func (c *Client) registerKeyPureFor(ctx context.Context, dev *Device) (string, e
 		return codec.DecryptContentKey(kr.Data.Key)
 	}
 	return "", lastErr
+}
+
+func (c *Client) registerKeyLegacyFor(ctx context.Context, dev *Device) (string, error) {
+	if dev == nil || dev.DeviceID == "" {
+		return "", errors.New("设备未注册")
+	}
+	content, err := codec.RegisterKeyContentLegacy(dev.DeviceID)
+	if err != nil {
+		return "", err
+	}
+	payload := fmt.Sprintf(`{"content":%q,"keyver":1}`, content)
+	q := url.Values{"aid": {aid}, "device_id": {dev.DeviceID}, "iid": {dev.InstallID}, "version_name": {cnVersionName}}
+	target := keyURL + "?" + q.Encode()
+	hdr := map[string]string{
+		"User-Agent":      dev.AppUA(),
+		"Content-Type":    "application/x-www-form-urlencoded",
+		"x-ss-req-ticket": formatInt64(time.Now().UnixMilli()),
+		"x-ss-stub":       strings.ToUpper(signer.MD5Hex(payload)),
+	}
+	if ck := dev.Cookie(); ck != "" {
+		hdr["Cookie"] = ck
+	}
+	c.signRequest(ctx, target, q, hdr, []byte(payload))
+
+	raw, status, err := c.doRaw(ctx, http.MethodPost, target, hdr, []byte(payload))
+	if err != nil {
+		return "", err
+	}
+	var kr struct {
+		Data struct {
+			Key string `json:"key"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &kr); err != nil || kr.Data.Key == "" {
+		return "", &APIError{Status: status, Body: string(raw), Msg: "内容密钥申请失败"}
+	}
+	return codec.DecryptContentKey(kr.Data.Key)
 }

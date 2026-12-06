@@ -64,6 +64,28 @@ func (f *FallbackSigner) SignURIContext(ctx context.Context, target string, q ur
 	return f.SignURIWithOptions(ctx, target, q, cookie, body, false)
 }
 
+// SignRequest 实现 HeaderSigner：优先透传完整请求头送远程签名，失败时自动退回本地纯算。
+func (f *FallbackSigner) SignRequest(ctx context.Context, target string, headers map[string]string, body []byte) map[string]string {
+	if f.Primary != nil {
+		if hs, ok := f.Primary.(HeaderSigner); ok {
+			if h := hs.SignRequest(ctx, target, headers, body); len(h) > 0 {
+				return h
+			}
+		} else if h := SignURLWithOptions(ctx, f.Primary, target, nil, headers["Cookie"], body, true); len(h) > 0 {
+			return h
+		}
+	}
+	if f.Fallback == nil {
+		return nil
+	}
+	if hs, ok := f.Fallback.(HeaderSigner); ok {
+		if h := hs.SignRequest(ctx, target, headers, body); len(h) > 0 {
+			return h
+		}
+	}
+	return SignURLWithOptions(ctx, f.Fallback, target, nil, headers["Cookie"], body, true)
+}
+
 // SignRawQuery 实现 RawQuerySigner：优先远程签名，否则由 Fallback 按原始查询串签名（支持 withGorgon）。
 func (f *FallbackSigner) SignRawQuery(rawQuery string, body []byte, withGorgon bool) map[string]string {
 	if f.Fallback == nil {

@@ -9,20 +9,23 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * 轻量 HTTP 服务：仅依赖 JDK 自带的 com.sun.net.httpserver。
- *
- * 提供与原 unidbg 服务兼容的接口子集，Go 端直接复用：
+ * 轻量 HTTP 签名与批量正文服务：
  *   GET  /api/health
- *   GET  /api/fqnovel/chapter/{bookId}/{chapterId}
+ *   GET  /api/fq-signature/health
  *   POST /api/fq-signature/generateSignature
  *   POST /api/fq-signature/generateSignatureWithMap
- *   GET  /api/fq-signature/health
+ *   POST /api/fqnovel/chapter/batch
+ *   GET  /api/fqnovel/chapter/{bookId}/{chapterId}
+ *   POST /api/device
  */
 public class Main {
 
@@ -44,12 +47,15 @@ public class Main {
         keyService = new KeyService(signer, cfg);
         chapters = new ChapterService(signer, cfg, keyService);
 
-        // 启动时预热内容密钥
-        try {
-            keyService.getContentKey();
-            Log.info("✓ 内容密钥就绪");
-        } catch (Exception e) {
-            Log.warn("内容密钥预热失败（首次取章时会重试）: {}", e.getMessage());
+        // 仅在显式配置了自有 FQ_DEVICE_ID 时启动预热，避免默认示例设备白打一次风控请求
+        String envDev = System.getenv("FQ_DEVICE_ID");
+        if (envDev != null && !envDev.trim().isEmpty()) {
+            try {
+                keyService.getContentKey();
+                Log.info("✓ 内容密钥就绪");
+            } catch (Exception e) {
+                Log.warn("内容密钥预热失败（首次取章时会重试）: {}", e.getMessage());
+            }
         }
 
         HttpServer server = HttpServer.create(new InetSocketAddress(port), 128);
@@ -59,6 +65,7 @@ public class Main {
         server.createContext("/api/fq-signature/health", Main::handleHealth);
         server.createContext("/api/fq-signature/generateSignature", Main::handleSignString);
         server.createContext("/api/fq-signature/generateSignatureWithMap", Main::handleSignMap);
+        server.createContext("/api/fqnovel/chapter/batch", Main::handleChapterBatch);
         server.createContext("/api/fqnovel/chapter/", Main::handleChapter);
         server.createContext("/api/device", Main::handleSetDevice);
 
@@ -72,8 +79,6 @@ public class Main {
         Log.info("服务已启动: http://0.0.0.0:{}", port);
     }
 
-    // ---------- 健康检查 ----------
-
     private static void handleHealth(HttpExchange ex) throws IOException {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("status", "UP");
@@ -84,8 +89,6 @@ public class Main {
         m.put("timestamp", System.currentTimeMillis());
         sendJson(ex, 200, toJson(m));
     }
-
-    // ---------- 签名接口 ----------
 
     private static void handleSignString(HttpExchange ex) throws IOException {
         REQUESTS.incrementAndGet();
@@ -133,17 +136,6 @@ public class Main {
         }
     }
 
-    // ---------- 设备切换 ----------
-
-    /**
-     * 运行时切换模拟设备。
-     *
-     * POST /api/device
-     * {"deviceId":"...","installId":"...","cdid":"...","deviceBrand":"...",
-     *  "deviceType":"...","osVersion":"...","resolution":"...","dpi":"..."}
-     *
-     * 设备被限流后，由上层注册新设备并推过来；内容密钥与设备绑定，切换后立即失效。
-     */
     private static void handleSetDevice(HttpExchange ex) throws IOException {
         if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) {
             sendJson(ex, 405, "{\"ok\":false,\"error\":\"method not allowed\"}");
@@ -165,15 +157,20 @@ public class Main {
                     Json.getString(body, "resolution"),
                     Json.getString(body, "dpi"),
                     Json.getString(body, "osVersion"));
-            // 内容密钥与设备绑定：立刻重新申请，避免切换后的第一读拿不到密钥
-            keyService.invalidate();
-            try {
-                keyService.getContentKey();
-            } catch (Exception e) {
-                Log.warn("新设备内容密钥申请失败: {}", e.getMessage());
-                sendJson(ex, 200, "{\"ok\":false,\"deviceId\":\"" + ChapterService.jsonEscape(cfg.getDeviceId())
-                        + "\",\"error\":\"" + ChapterService.jsonEscape("新设备密钥申请失败: " + e.getMessage()) + "\"}");
-                return;
+
+            String pushedKey = Json.getString(body, "contentKey");
+            if (pushedKey != null && pushedKey.trim().length() == 32) {
+                keyService.setContentKey(pushedKey);
+            } else {
+                keyService.invalidate();
+                try {
+                    keyService.getContentKey();
+                } catch (Exception e) {
+                    Log.warn("新设备内容密钥申请失败: {}", e.getMessage());
+                    sendJson(ex, 200, "{\"ok\":false,\"deviceId\":\"" + ChapterService.jsonEscape(cfg.getDeviceId())
+                            + "\",\"error\":\"" + ChapterService.jsonEscape("新设备密钥申请失败: " + e.getMessage()) + "\"}");
+                    return;
+                }
             }
             Log.info("设备已切换: deviceId={} installId={}", cfg.getDeviceId(), cfg.getInstallId());
             sendJson(ex, 200, "{\"ok\":true,\"deviceId\":\"" + ChapterService.jsonEscape(cfg.getDeviceId())
@@ -185,12 +182,66 @@ public class Main {
         }
     }
 
-    // ---------- 正文接口 ----------
+    private static void handleChapterBatch(HttpExchange ex) throws IOException {
+        REQUESTS.incrementAndGet();
+        if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) {
+            sendJson(ex, 405, "{\"code\":-1,\"message\":\"method not allowed\"}");
+            return;
+        }
+        try {
+            String body = readBody(ex);
+            String bookId = Json.getString(body, "bookId");
+            List<String> ids = Json.getStringList(body, "chapterIds");
+            if (ids.isEmpty()) {
+                String csv = Json.getString(body, "itemIds");
+                if (csv != null && !csv.trim().isEmpty()) {
+                    ids = new ArrayList<>(Arrays.asList(csv.split(",")));
+                }
+            }
+            if (ids.isEmpty()) {
+                sendJson(ex, 400, "{\"code\":-1,\"message\":\"chapterIds required\"}");
+                return;
+            }
+            Map<String, ChapterService.ChapterData> got = chapters.fetchBatch(bookId, ids);
+            if (got.isEmpty()) {
+                ERRORS.incrementAndGet();
+                sendJson(ex, 200, "{\"code\":-1,\"message\":\"批量获取章节失败（可能触发风控或设备需更新）\"}");
+                return;
+            }
+            StringBuilder out = new StringBuilder(got.size() * 4096 + 128);
+            out.append("{\"code\":0,\"message\":\"success\",\"data\":{\"chapters\":{");
+            boolean first = true;
+            for (Map.Entry<String, ChapterService.ChapterData> entry : got.entrySet()) {
+                if (!first) {
+                    out.append(',');
+                }
+                first = false;
+                ChapterService.ChapterData d = entry.getValue();
+                out.append('"').append(ChapterService.jsonEscape(entry.getKey())).append("\":{");
+                out.append("\"chapterId\":\"").append(ChapterService.jsonEscape(d.chapterId)).append("\",");
+                out.append("\"bookId\":\"").append(ChapterService.jsonEscape(bookId == null ? "" : bookId)).append("\",");
+                out.append("\"title\":\"").append(ChapterService.jsonEscape(d.title)).append("\",");
+                out.append("\"txtContent\":\"").append(ChapterService.jsonEscape(d.txtContent)).append("\",");
+                out.append("\"rawContent\":\"").append(ChapterService.jsonEscape(d.rawContent)).append("\",");
+                out.append("\"wordCount\":").append(d.wordCount);
+                out.append('}');
+            }
+            out.append("}}}");
+            sendJson(ex, 200, out.toString());
+        } catch (Exception e) {
+            ERRORS.incrementAndGet();
+            Log.error("批量取章失败", e);
+            sendJson(ex, 200, "{\"code\":-1,\"message\":\"" + ChapterService.jsonEscape(e.getMessage()) + "\"}");
+        }
+    }
 
     private static void handleChapter(HttpExchange ex) throws IOException {
-        REQUESTS.incrementAndGet();
         String path = ex.getRequestURI().getPath();
-        // /api/fqnovel/chapter/{bookId}/{chapterId}
+        if ("/api/fqnovel/chapter/batch".equals(path)) {
+            handleChapterBatch(ex);
+            return;
+        }
+        REQUESTS.incrementAndGet();
         String[] parts = path.split("/");
         if (parts.length < 6) {
             sendJson(ex, 400, "{\"code\":-1,\"message\":\"usage: /api/fqnovel/chapter/{bookId}/{chapterId}\"}");
@@ -207,117 +258,27 @@ public class Main {
                 sendJson(ex, 200, "{\"code\":-1,\"message\":\"获取章节失败（可能触发风控或设备需更新）\"}");
                 return;
             }
-            String plain = stripLeadingTitle(stripHtml(text), extractTitle(text));
+            String title = ChapterService.extractTitle(text);
+            String plain = ChapterService.stripLeadingTitle(ChapterService.stripHtml(text), title);
             StringBuilder out = new StringBuilder(plain.length() * 2 + 256);
             out.append("{\"code\":0,\"message\":\"success\",\"data\":{");
             out.append("\"chapterId\":\"").append(chapterId).append("\",");
             out.append("\"bookId\":\"").append(bookId).append("\",");
-            out.append("\"title\":\"").append(ChapterService.jsonEscape(extractTitle(text))).append("\",");
+            out.append("\"title\":\"").append(ChapterService.jsonEscape(title)).append("\",");
             out.append("\"txtContent\":\"").append(ChapterService.jsonEscape(plain)).append("\",");
             out.append("\"rawContent\":\"").append(ChapterService.jsonEscape(text)).append("\",");
-            out.append("\"wordCount\":").append(countChars(plain));
+            out.append("\"wordCount\":").append(ChapterService.countChars(plain));
             out.append("}}");
             sendJson(ex, 200, out.toString());
             Log.debug("章节 {} 完成，耗时 {} ms", chapterId, System.currentTimeMillis() - t0);
         } catch (Exception e) {
             ERRORS.incrementAndGet();
             Log.error("取章失败 " + chapterId, e);
-            sendJson(ex, 200, "{\"code\":-1,\"message\":\""
-                    + ChapterService.jsonEscape(e.getMessage()) + "\"}");
+            sendJson(ex, 200, "{\"code\":-1,\"message\":\"" + ChapterService.jsonEscape(e.getMessage()) + "\"}");
         }
     }
-
-    private static String extractTitle(String html) {
-        int i = html.indexOf("<h1");
-        if (i < 0) {
-            return "";
-        }
-        int gt = html.indexOf('>', i);
-        int end = html.indexOf("</h1>", gt);
-        if (gt < 0 || end < 0) {
-            return "";
-        }
-        return stripHtml(html.substring(gt + 1, end)).trim();
-    }
-
-    /** 去掉正文开头重复的章标题（正文 HTML 里的 h1 与接口返回的 title 重复）。 */
-    static String stripLeadingTitle(String body, String title) {
-        if (body == null || body.isEmpty() || title == null || title.isEmpty()) {
-            return body;
-        }
-        String want = title.replaceAll("\\s+", "");
-        int ti = 0;
-        int i = 0;
-        for (; i < body.length() && ti < want.length(); i++) {
-            char c = body.charAt(i);
-            if (Character.isWhitespace(c)) {
-                continue;
-            }
-            if (c != want.charAt(ti)) {
-                return body;
-            }
-            ti++;
-        }
-        if (ti < want.length()) {
-            return body;
-        }
-        while (i < body.length() && Character.isWhitespace(body.charAt(i))) {
-            i++;
-        }
-        return body.substring(i);
-    }
-
-    private static int countChars(String s) {
-        return s.codePointCount(0, s.length());
-    }
-
-    /** 去标签 + 保留段落换行。 */
-    static String stripHtml(String s) {
-        String t = s;
-        // 段落边界转换行
-        t = t.replaceAll("(?i)</p\\s*>", "\n");
-        t = t.replaceAll("(?i)<br\\s*/?>", "\n");
-        t = t.replaceAll("(?i)</div\\s*>", "\n");
-        // 标题单独成行，避免与正文首段粘在一起
-        t = t.replaceAll("(?i)</h[1-6]\\s*>", "\n");
-        // 去 CDATA / 注释
-        t = t.replaceAll("(?s)<!\\[CDATA\\[.*?\\]\\]>", "");
-        t = t.replaceAll("(?s)<!--.*?-->", "");
-        // 去 script/style
-        t = t.replaceAll("(?s)<script.*?</script>", "");
-        t = t.replaceAll("(?s)<style.*?</style>", "");
-        // 去其余标签
-        t = t.replaceAll("<[^>]+>", "");
-        // HTML 实体
-        t = t.replace("&nbsp;", " ").replace("&amp;", "&")
-             .replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"");
-        // 规整空行
-        StringBuilder sb = new StringBuilder(t.length());
-        boolean prevNl = false;
-        for (int i = 0; i < t.length(); i++) {
-            char c = t.charAt(i);
-            if (c == '\n' || c == '\r') {
-                if (!prevNl) {
-                    sb.append('\n');
-                    prevNl = true;
-                }
-            } else if (c == ' ' || c == '\t' || c == '\u3000') {
-                if (!prevNl) {
-                    sb.append(c);
-                }
-            } else {
-                sb.append(c);
-                prevNl = false;
-            }
-        }
-        return sb.toString().trim();
-    }
-
-    // ---------- 工具 ----------
 
     private static String readBody(HttpExchange ex) throws IOException {
-        // Java 8 没有 InputStream.readAllBytes()，手动读流。
-        // 请求体都很小（JSON），默认缓冲区即可。
         InputStream in = ex.getRequestBody();
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         byte[] buf = new byte[4096];

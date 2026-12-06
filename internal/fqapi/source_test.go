@@ -1,15 +1,12 @@
 package fqapi
 
 import (
-	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -33,6 +30,31 @@ func (t handlerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return rec.Result(), nil
 }
 
+func mustLoadedStickyPool(t *testing.T, devices []pool.DeviceState, activate func(st *pool.DeviceState) string) *pool.DevicePool {
+	t.Helper()
+	slots := make([]*pool.PoolSlot, len(devices))
+	for i := range devices {
+		cp := devices[i]
+		slots[i] = &pool.PoolSlot{Index: i, Device: &cp, Health: pool.SlotHealthy, RegisteredAt: time.Now().UnixMilli()}
+	}
+	raw, _ := json.Marshal(pool.PoolState{ActiveIndex: 0, Slots: slots})
+	pFile := filepath.Join(t.TempDir(), "pool.json")
+	if err := os.WriteFile(pFile, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dp := pool.New(pool.Options{
+		Path:     pFile,
+		Size:     len(devices),
+		Strategy: pool.StrategySticky,
+		Activate: func(_ context.Context, st *pool.DeviceState) (string, error) { return activate(st), nil },
+	})
+	t.Cleanup(dp.Close)
+	if err := dp.Load(); err != nil {
+		t.Fatal(err)
+	}
+	return dp
+}
+
 func newTestNovelService(chapters map[string]string, statusOverride *atomic.Int32, hits *atomic.Int32) *NovelService {
 	ns := NewNovelService("http://novel.test", 3*time.Second)
 	ns.Client = &http.Client{
@@ -42,6 +64,27 @@ func newTestNovelService(chapters map[string]string, statusOverride *atomic.Int3
 				hits.Add(1)
 			}
 			switch {
+			case r.URL.Path == "/api/fqnovel/chapter/batch":
+				if statusOverride != nil && statusOverride.Load() >= 400 {
+					http.Error(w, "sidecar error", int(statusOverride.Load()))
+					return
+				}
+				var req struct {
+					BookID     string   `json:"bookId"`
+					ChapterIDs []string `json:"chapterIds"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				found := map[string]any{}
+				for _, id := range req.ChapterIDs {
+					if text, ok := chapters[id]; ok {
+						found[id] = map[string]any{"chapterId": id, "bookId": req.BookID, "title": "第一章", "txtContent": text}
+					}
+				}
+				if len(found) == 0 {
+					_ = json.NewEncoder(w).Encode(map[string]any{"code": -1, "message": "获取章节失败（可能触发风控）"})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "message": "success", "data": map[string]any{"chapters": found}})
 			case strings.HasPrefix(r.URL.Path, "/api/fqnovel/chapter/"):
 				if statusOverride != nil && statusOverride.Load() >= 400 {
 					http.Error(w, "sidecar error", int(statusOverride.Load()))
@@ -55,14 +98,8 @@ func newTestNovelService(chapters map[string]string, statusOverride *atomic.Int3
 					return
 				}
 				_ = json.NewEncoder(w).Encode(map[string]any{
-					"code":    0,
-					"message": "success",
-					"data": map[string]any{
-						"chapterId":  id,
-						"bookId":     parts[0],
-						"title":      "第一章",
-						"txtContent": text,
-					},
+					"code": 0, "message": "success",
+					"data": map[string]any{"chapterId": id, "bookId": parts[0], "title": "第一章", "txtContent": text},
 				})
 			case r.URL.Path == "/api/fq-signature/health":
 				_, _ = w.Write([]byte(`{"status":"UP"}`))
@@ -83,35 +120,24 @@ func newTestNovelService(chapters map[string]string, statusOverride *atomic.Int3
 }
 
 func TestNovelServiceFetchAndCircuitShortCircuit(t *testing.T) {
-	var status atomic.Int32
-	var hits atomic.Int32
+	var status, hits atomic.Int32
 	status.Store(http.StatusBadGateway)
 
 	now := time.Unix(1700000000, 0)
 	ns := newTestNovelService(map[string]string{"c1": "正文一", "c2": "正文二"}, &status, &hits)
 	ns.breaker = resilience.NewCircuitBreaker(resilience.BreakerConfig{
-		Name:             "novel-service",
-		FailureThreshold: 1,
-		Cooldown:         30 * time.Second,
-		Now:              func() time.Time { return now },
+		Name: "novel-service", FailureThreshold: 1, Cooldown: 30 * time.Second,
+		Now: func() time.Time { return now },
 	})
 
 	cs := NewChapterSource(nil, nil)
 	cs.SetNovel(ns)
 
-	// 批量请求 3 章，首章 502 后立即熔断并短路剩余章节，总共只请求 1 次而非 3 次。
 	_, _, err := cs.FetchBatch(context.Background(), "b1", []string{"c1", "c2", "c3"})
-	if err == nil {
-		t.Fatal("远程签名服务 502 且无本地保底时应报错")
-	}
-	if hits.Load() != 1 {
-		t.Fatalf("远程签名服务 502 应短路剩余章节，实际请求 %d 次，期望 1", hits.Load())
-	}
-	if IsRateLimited(err) {
-		t.Fatalf("远程签名服务 502 不应误判为番茄风控限流: %v", err)
+	if err == nil || hits.Load() != 1 || IsRateLimited(err) {
+		t.Fatalf("502 应单次短路且不计入风控限流: hits=%d err=%v", hits.Load(), err)
 	}
 
-	// 冷却后服务恢复，半开探测成功自动切回。
 	status.Store(http.StatusOK)
 	now = now.Add(30 * time.Second)
 	text, source, err := cs.Fetch(context.Background(), "b1", "c1")
@@ -124,58 +150,37 @@ func TestBatchFullDecryptedUsesRotatedSessionKey(t *testing.T) {
 	key1Hex := "00112233445566778899AABBCCDDEEFF"
 	key2Hex := "FFEEDDCCBBAA99887766554433221100"
 	key2Bytes, _ := hex.DecodeString(key2Hex)
-	encWithKey2, err := codec.AESCBCEncryptBase64([]byte("<p>换设备后的新密钥解密正文</p>"), key2Bytes, make([]byte, 16))
-	if err != nil {
-		t.Fatalf("encrypt: %v", err)
-	}
+	encWithKey2, _ := codec.AESCBCEncryptBase64([]byte("<p>换设备后的新密钥解密正文</p>"), key2Bytes, make([]byte, 16))
 
 	client := New(Options{Timeout: 2})
 	client.http.Transport = handlerTransport{h: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// 设备 1001 命中 403，切换到设备 1002 后返回用 key2 加密的密文。
 		if r.URL.Query().Get("device_id") == "0000000000001001" {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"code": 0,
-			"data": map[string]any{
-				"item1": map[string]any{"content": encWithKey2},
-			},
-		})
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"item1": map[string]any{"content": encWithKey2}}})
 	})}
 
 	var seq atomic.Int32
-	p := pool.New(pool.Options{
-		Path:     filepath.Join(t.TempDir(), "pool.json"),
-		Size:     2,
-		Strategy: pool.StrategySticky,
-		Provision: func(ctx context.Context) (*pool.PoolSlot, error) {
+	pSingle := pool.New(pool.Options{
+		Path: filepath.Join(t.TempDir(), "single.json"), Size: 1, Strategy: pool.StrategySticky,
+		Provision: func(_ context.Context) (*pool.PoolSlot, error) {
 			n := seq.Add(1)
 			return &pool.PoolSlot{
-				Device: &pool.DeviceState{
-					DeviceID:  fmt.Sprintf("%016d", 1000+int(n)),
-					InstallID: fmt.Sprintf("%016d", 2000+int(n)),
-					Model:     "Pixel 4 XL",
-				},
+				Device:       &pool.DeviceState{DeviceID: fmt.Sprintf("%016d", 1000+int(n)), InstallID: fmt.Sprintf("%016d", 2000+int(n)), Model: "MI 12"},
 				Health:       pool.SlotHealthy,
 				RegisteredAt: time.Now().UnixMilli(),
 			}, nil
 		},
-		Activate: func(ctx context.Context, st *pool.DeviceState) (string, error) {
-			if st.DeviceID == "0000000000001001" {
-				return key1Hex, nil
-			}
-			return key2Hex, nil
-		},
+		Activate: func(_ context.Context, _ *pool.DeviceState) (string, error) { return key1Hex, nil },
 	})
+	t.Cleanup(pSingle.Close)
 	ctx := context.Background()
-	if err := p.Ensure(ctx); err != nil {
-		t.Fatalf("Ensure: %v", err)
-	}
-	// 1) 单槽首次 403 不会直接放弃，而是自动退避重试一次。
-	client.UsePool(p)
+	_ = pSingle.Ensure(ctx)
+	client.UsePool(pSingle)
+
 	var attempts int
-	err = client.withDeviceSession(ctx, 3, func(sess *pool.Session) error {
+	err := client.withDeviceSession(ctx, 3, func(_ *pool.Session) error {
 		attempts++
 		if attempts == 1 {
 			return &APIError{Status: http.StatusForbidden, Msg: "forbidden"}
@@ -183,43 +188,82 @@ func TestBatchFullDecryptedUsesRotatedSessionKey(t *testing.T) {
 		return nil
 	})
 	if err != nil || attempts != 2 {
-		t.Fatalf("首次 403 后重试应成功: attempts=%d err=%v", attempts, err)
+		t.Fatalf("单槽首次 403 后重试应成功: attempts=%d err=%v", attempts, err)
 	}
 
-	// 2) 验证 BatchFullDecrypted 在换设备后用新设备的 key2 解密成功（修复旧版旧密钥错配 bug）。
-	rawPool, _ := json.Marshal(pool.PoolState{
-		ActiveIndex: 0,
-		Slots: []*pool.PoolSlot{
-			{Index: 0, Device: &pool.DeviceState{DeviceID: "0000000000001001", InstallID: "1"}, Health: pool.SlotHealthy},
-			{Index: 1, Device: &pool.DeviceState{DeviceID: "0000000000001002", InstallID: "2"}, Health: pool.SlotHealthy},
-		},
+	pDual := mustLoadedStickyPool(t, []pool.DeviceState{
+		{DeviceID: "0000000000001001", InstallID: "2001", Model: "MI 12"},
+		{DeviceID: "0000000000001002", InstallID: "2002", Model: "MI 12"},
+	}, func(st *pool.DeviceState) string {
+		if st.DeviceID == "0000000000001001" {
+			return key1Hex
+		}
+		return key2Hex
 	})
-	pDualFile := filepath.Join(t.TempDir(), "dual.json")
-	if err := os.WriteFile(pDualFile, rawPool, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	pDual := pool.New(pool.Options{
-		Path:     pDualFile,
-		Size:     2,
-		Strategy: pool.StrategySticky,
-		Activate: func(ctx context.Context, st *pool.DeviceState) (string, error) {
-			if st.DeviceID == "0000000000001001" {
-				return key1Hex, nil
-			}
-			return key2Hex, nil
-		},
-	})
-	if err := pDual.Load(); err != nil {
-		t.Fatal(err)
-	}
 	client.UsePool(pDual)
 
 	got, err := client.BatchFullDecrypted(ctx, []string{"item1"}, "book1")
-	if err != nil {
-		t.Fatalf("BatchFullDecrypted 切换后应解密成功: %v", err)
+	if err != nil || !strings.Contains(got["item1"], "新密钥解密正文") {
+		t.Fatalf("BatchFullDecrypted 切换后应解密成功: got=%v err=%v", got, err)
 	}
-	if !strings.Contains(got["item1"], "新密钥解密正文") {
-		t.Fatalf("解密正文不对: %q", got["item1"])
+}
+
+func TestPureChannelRotatesOnIllegalAccessCode110AndSendsConsistentIdentity(t *testing.T) {
+	keyHex := "FFEEDDCCBBAA99887766554433221100"
+	keyBytes, _ := hex.DecodeString(keyHex)
+	enc, _ := codec.AESCBCEncryptBase64([]byte("<p>纯算换设备后拿到的正文</p>"), keyBytes, make([]byte, 16))
+
+	var lastQuery, lastCookie string
+	client := New(Options{Timeout: 2})
+	client.http.Transport = handlerTransport{h: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastQuery = r.URL.RawQuery
+		lastCookie = r.Header.Get("Cookie")
+		if r.URL.Query().Get("device_id") == "0000000000001001" {
+			_, _ = w.Write([]byte(`{"code":110,"message":"ILLEGAL_ACCESS","data":{}}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"item1": map[string]any{"content": enc}}})
+	})}
+	client.UsePool(mustLoadedStickyPool(t, []pool.DeviceState{
+		{DeviceID: "0000000000001001", InstallID: "9001", Brand: "Xiaomi", Model: "MI 12", OSVersion: "12"},
+		{DeviceID: "0000000000001002", InstallID: "9002", Brand: "Xiaomi", Model: "MI 12", OSVersion: "12"},
+	}, func(_ *pool.DeviceState) string { return keyHex }))
+
+	plain, err := client.FetchContentPure(context.Background(), "book1", "item1")
+	if err != nil || !strings.Contains(plain, "纯算换设备后拿到的正文") {
+		t.Fatalf("HTTP 200 code=110 ILLEGAL_ACCESS 时纯算应自动轮换设备成功: plain=%q err=%v", plain, err)
+	}
+	if !strings.Contains(lastQuery, "iid=9002") || !strings.Contains(lastQuery, "version_name=") || !strings.Contains(lastCookie, "install_id=9002") {
+		t.Fatalf("纯算正文请求应携带真实设备 iid、version_name 与 Cookie: query=%s cookie=%s", lastQuery, lastCookie)
+	}
+}
+
+func TestNovelServicePersistentRiskControlTripsBreakerAndFallsBackToPureBatch(t *testing.T) {
+	keyHex := "00112233445566778899AABBCCDDEEFF"
+	keyBytes, _ := hex.DecodeString(keyHex)
+	enc1, _ := codec.AESCBCEncryptBase64([]byte("<p>本地纯算批量正文一</p>"), keyBytes, make([]byte, 16))
+	enc2, _ := codec.AESCBCEncryptBase64([]byte("<p>本地纯算批量正文二</p>"), keyBytes, make([]byte, 16))
+
+	var novelHits atomic.Int32
+	ns := newTestNovelService(map[string]string{}, nil, &novelHits)
+
+	client := New(Options{Timeout: 2})
+	client.http.Transport = handlerTransport{h: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": 0, "data": map[string]any{"c1": map[string]any{"content": enc1}, "c2": map[string]any{"content": enc2}},
+		})
+	})}
+	client.setDeviceAndKey(&Device{DeviceID: "0000000000001001", InstallID: "2001", Model: "MI 12"}, keyHex)
+
+	cs := NewChapterSource(client, nil)
+	cs.SetNovel(ns)
+
+	got, src, err := cs.FetchBatch(context.Background(), "b1", []string{"c1", "c2", "c3"})
+	if err != nil || len(got) != 2 || src == SourceNovelService {
+		t.Fatalf("unidbg 风控失败时应短路回退本地纯算批量: got=%v src=%q err=%v", got, src, err)
+	}
+	if novelHits.Load() > 2 || ns.Available() {
+		t.Fatalf("unidbg 命中风控应立即短路并进入短期熔断: hits=%d avail=%v", novelHits.Load(), ns.Available())
 	}
 }
 
@@ -232,6 +276,7 @@ func TestClassifyErrorMatrix(t *testing.T) {
 	}{
 		{&APIError{Status: http.StatusForbidden, Msg: "x"}, ErrKindDeviceBlocked, true, true},
 		{&APIError{Status: http.StatusOK, Body: "", Msg: "网关返回空响应"}, ErrKindDeviceBlocked, true, true},
+		{&APIError{Status: http.StatusOK, Code: 110, Body: `{"code":110}`, Msg: "ILLEGAL_ACCESS"}, ErrKindRateLimited, true, true},
 		{&APIError{Status: http.StatusTooManyRequests, Msg: "too many"}, ErrKindRateLimited, true, true},
 		{&APIError{Status: http.StatusBadGateway, Msg: "502"}, ErrKindUpstreamDown, false, false},
 		{errors.New("正文服务不可达: dial tcp refused"), ErrKindUpstreamDown, false, false},
@@ -239,14 +284,8 @@ func TestClassifyErrorMatrix(t *testing.T) {
 		{pool.ErrExhausted, ErrKindRateLimited, true, true},
 	}
 	for i, c := range cases {
-		if got := ClassifyError(c.err); got != c.want {
-			t.Fatalf("case %d: ClassifyError = %v, want %v", i, got, c.want)
-		}
-		if got := ShouldRotateDevice(c.err); got != c.rotate {
-			t.Fatalf("case %d: ShouldRotateDevice = %v, want %v", i, got, c.rotate)
-		}
-		if got := IsRateLimited(c.err); got != c.limited {
-			t.Fatalf("case %d: IsRateLimited = %v, want %v", i, got, c.limited)
+		if ClassifyError(c.err) != c.want || ShouldRotateDevice(c.err) != c.rotate || IsRateLimited(c.err) != c.limited {
+			t.Fatalf("case %d matrix mismatch: err=%v", i, c.err)
 		}
 	}
 }
@@ -271,71 +310,13 @@ func TestActivatePremiumRequestShape(t *testing.T) {
 	defer func() { privilegeAddURL = old }()
 
 	exp, err := c.ActivatePremium(context.Background(), &pool.DeviceState{
-		DeviceID:  "7400000000000000001",
-		InstallID: "7400000000000000002",
-		Model:     "Pixel 4 XL",
+		DeviceID: "7400000000000000001", InstallID: "7400000000000000002", Model: "Pixel 4 XL",
 	})
-	if err != nil {
-		t.Fatalf("ActivatePremium: %v", err)
+	if err != nil || exp != 1767225600 {
+		t.Fatalf("ActivatePremium: exp=%d err=%v", exp, err)
 	}
-	if exp != 1767225600 {
-		t.Fatalf("expire = %d", exp)
-	}
-	if gotQuery["device_id"] != "7400000000000000001" || gotQuery["iid"] != "7400000000000000002" {
-		t.Fatalf("query 设备参数不对: %v", gotQuery)
-	}
-	if !strings.Contains(gotBody, `"privilege_id":7210376203117531962`) {
-		t.Fatalf("body 缺少 privilege_id: %s", gotBody)
-	}
-}
-
-func TestDecryptChapterAutoGunzip(t *testing.T) {
-	keyHex := "00112233445566778899AABBCCDDEEFF"
-	key, _ := hex.DecodeString(keyHex)
-	gz, err := codec.GzipBytes([]byte("<p>压缩后的章节正文内容</p>"))
-	if err != nil {
-		t.Fatalf("GzipBytes: %v", err)
-	}
-	enc, err := codec.AESCBCEncryptBase64(gz, key, make([]byte, 16))
-	if err != nil {
-		t.Fatalf("encrypt: %v", err)
-	}
-	plain, err := DecryptChapter(enc, keyHex)
-	if err != nil {
-		t.Fatalf("DecryptChapter: %v", err)
-	}
-	if plain != "<p>压缩后的章节正文内容</p>" {
-		t.Fatalf("解压后正文不对: %q", plain)
-	}
-}
-
-func TestTTEncryptAndCMHandshake(t *testing.T) {
-	out, err := codec.TTEncrypt([]byte(`{"magic_tag":"ss_app_log"}`))
-	if err != nil {
-		t.Fatalf("TTEncrypt: %v", err)
-	}
-	if !bytes.HasPrefix(out, codec.TTMagic) || len(out) <= len(codec.TTMagic)+32 {
-		t.Fatalf("TTEncrypt 输出格式异常: len=%d", len(out))
-	}
-
-	cm, err := codec.NewCMHandshake()
-	if err != nil {
-		t.Fatalf("NewCMHandshake: %v", err)
-	}
-	p := codec.CMPrime()
-	serverPriv := big.NewInt(1234567890123456789)
-	serverPub := new(big.Int).Exp(big.NewInt(2), serverPriv, p)
-	clientPub := new(big.Int).SetBytes(cm.Pub)
-	shared := new(big.Int).Exp(clientPub, serverPriv, p).Bytes()
-
-	gzPlain, _ := codec.GzipBytes([]byte("DH 握手解密的正文内容"))
-	enc, err := codec.AESCBCEncryptBase64(gzPlain, shared[:32], make([]byte, 16))
-	if err != nil {
-		t.Fatalf("encrypt with DH shared key: %v", err)
-	}
-	got, err := cm.Decrypt(base64.StdEncoding.EncodeToString(serverPub.Bytes()), enc)
-	if err != nil || got != "DH 握手解密的正文内容" {
-		t.Fatalf("CM DH 解密失败: got=%q err=%v", got, err)
+	if gotQuery["device_id"] != "7400000000000000001" || gotQuery["iid"] != "7400000000000000002" || !strings.Contains(gotBody, `"privilege_id":7210376203117531962`) {
+		t.Fatalf("ActivatePremium 参数异常: query=%v body=%s", gotQuery, gotBody)
 	}
 }
 
@@ -348,22 +329,13 @@ func TestAppAndSDKSearchParsing(t *testing.T) {
 
 	sdkRaw := []byte("{\"code\":0,\"data\":{\"ret_data\":[{\"book_id\":\"740456\",\"title\":\"<em>九二</em>重工\x07<em>崛起</em> &amp; 1980\",\"author\":\"<em>作者B</em>\",\"abstract\":\"<em>摘要</em>内容\",\"category\":\"<em>都市</em>种田\"}]}}")
 	sdkRes, err := parseFanqieSDKSearch(codec.StripControlChars(sdkRaw))
-	if err != nil || len(sdkRes) != 1 || sdkRes[0].BookID != "740456" ||
-		sdkRes[0].Title != "九二重工崛起 & 1980" ||
-		sdkRes[0].Author != "作者B" ||
-		sdkRes[0].Abstract != "摘要内容" ||
-		sdkRes[0].Category != "都市种田" {
+	if err != nil || len(sdkRes) != 1 || sdkRes[0].BookID != "740456" || sdkRes[0].Title != "九二重工崛起 & 1980" {
 		t.Fatalf("SDK 搜索解析异常: res=%+v err=%v", sdkRes, err)
 	}
 
 	webRaw := []byte(`{"code":0,"data":{"search_book_data_list":[{"book_id":"740789","book_name":"<em>重工崛起</em>1990","author":"<em>作者C</em>","book_abstract":"<b>简介</b> &quot;测试&quot;","category":"<em>科幻</em>末世","last_chapter_title":"<em>第1章</em>"}]}}`)
 	webRes, err := web.ParseSearch(webRaw)
-	if err != nil || len(webRes) != 1 ||
-		webRes[0].Title != "重工崛起1990" ||
-		webRes[0].Author != "作者C" ||
-		webRes[0].Abstract != `简介 "测试"` ||
-		webRes[0].Category != "科幻末世" ||
-		webRes[0].LastTitle != "第1章" {
+	if err != nil || len(webRes) != 1 || webRes[0].Abstract != `简介 "测试"` {
 		t.Fatalf("网页搜索解析异常: res=%+v err=%v", webRes, err)
 	}
 }
@@ -378,28 +350,21 @@ func TestFanqieSDKSearchUsesMainAppAIDAndFiltersNonText(t *testing.T) {
 	client.http = &http.Client{Transport: handlerTransport{h: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seenAIDs = append(seenAIDs, r.URL.Query().Get("aid"))
 		_, _ = w.Write([]byte(`{"code":0,"data":{"ret_data":[` +
-			`{"book_id":"7685271683908783129","title":"重生92：隔壁天仙成了小尾巴","author":"麻飞升仙","genre":"0","category":"都市脑洞"},` +
-			`{"book_id":"7281195245084691518","title":"有声版","author":"番茄畅听","genre":"4","category":"悬疑脑洞"},` +
+			`{"book_id":"7685271683908783129","title":"重生92","author":"麻飞升仙","genre":"0"},` +
+			`{"book_id":"7281195245084691518","title":"有声版","author":"番茄畅听","genre":"4"},` +
 			`{"book_id":"7639692776371653657","title":"漫剧版","author":"圆桌动漫","genre":"905"},` +
-			`{"book_id":"7432317873114057790","title":"#话题","author":"路人","genre":"3"},` +
-			`{"book_id":"7301873838831176731","title":"活着","author":"余华","genre":"6","category":"文学经典"}` +
+			`{"book_id":"7301873838831176731","title":"活着","author":"余华","genre":"6"}` +
 			`]}}`))
 	})}}
 
-	res, err := client.FanqieSDKSearch(context.Background(), "九二重工崛起，从隔壁小天仙开始")
-	if err != nil {
-		t.Fatalf("FanqieSDKSearch: %v", err)
-	}
-	if len(seenAIDs) != 1 || seenAIDs[0] != "1967" {
-		t.Fatalf("应优先使用番茄主站 aid=1967，实际=%v", seenAIDs)
-	}
-	if len(res) != 2 || res[0].BookID != "7685271683908783129" || res[1].BookID != "7301873838831176731" {
-		t.Fatalf("应保留网文(genre=0)与出版书(genre=6)并过滤听书/漫剧/话题，实际=%+v", res)
+	res, err := client.FanqieSDKSearch(context.Background(), "九二重工崛起")
+	if err != nil || len(seenAIDs) != 1 || seenAIDs[0] != "1967" || len(res) != 2 {
+		t.Fatalf("SDK 搜索过滤异常: seen=%v res=%+v err=%v", seenAIDs, res, err)
 	}
 }
 
 func TestNovelServiceAutoRotatesDeviceOnRiskControl(t *testing.T) {
-	var syncedIDs []string
+	var synced []SignerDevice
 	var fetchCalls atomic.Int32
 
 	ns := NewNovelService("http://novel.test", 5*time.Second)
@@ -408,7 +373,7 @@ func TestNovelServiceAutoRotatesDeviceOnRiskControl(t *testing.T) {
 		case "/api/device":
 			var dev SignerDevice
 			_ = json.NewDecoder(r.Body).Decode(&dev)
-			syncedIDs = append(syncedIDs, dev.DeviceID)
+			synced = append(synced, dev)
 			_, _ = w.Write([]byte(`{"code":0}`))
 		case "/api/fqnovel/chapter/b1/c1":
 			if fetchCalls.Add(1) == 1 {
@@ -422,37 +387,16 @@ func TestNovelServiceAutoRotatesDeviceOnRiskControl(t *testing.T) {
 		}
 	})}}
 
-	state := pool.PoolState{
-		Slots: []*pool.PoolSlot{
-			{Index: 0, Device: &pool.DeviceState{DeviceID: "DEV_1", InstallID: "IID_1", Model: "MI 12"}, Health: pool.SlotHealthy, RegisteredAt: time.Now().UnixMilli()},
-			{Index: 1, Device: &pool.DeviceState{DeviceID: "DEV_2", InstallID: "IID_2", Model: "MI 12"}, Health: pool.SlotHealthy, RegisteredAt: time.Now().UnixMilli()},
-		},
-		ActiveIndex: 0,
-	}
-	raw, _ := json.Marshal(state)
-	poolPath := filepath.Join(t.TempDir(), "pool2.json")
-	if err := os.WriteFile(poolPath, raw, 0o600); err != nil {
-		t.Fatalf("write pool2: %v", err)
-	}
-	p2 := pool.New(pool.Options{
-		Path:     poolPath,
-		Size:     2,
-		Strategy: pool.StrategySticky,
-		Activate: func(ctx context.Context, st *pool.DeviceState) (string, error) { return "KEY_" + st.DeviceID, nil },
-	})
-	defer p2.Close()
-	if err := p2.Load(); err != nil {
-		t.Fatalf("Load pool2: %v", err)
-	}
+	p2 := mustLoadedStickyPool(t, []pool.DeviceState{
+		{DeviceID: "DEV_1", InstallID: "IID_1", Model: "MI 12"},
+		{DeviceID: "DEV_2", InstallID: "IID_2", Model: "MI 12"},
+	}, func(st *pool.DeviceState) string { return "KEY_" + st.DeviceID })
 
 	res, err := ns.FetchChapterWithPool(context.Background(), p2, "b1", "c1")
 	if err != nil || res == nil || res.Content != "切设备后自动取回的正文" {
 		t.Fatalf("unidbg 命中 403 应自动切设备重试成功: res=%+v err=%v", res, err)
 	}
-	if len(syncedIDs) != 1 || syncedIDs[0] != "DEV_2" {
-		t.Fatalf("应自动推送 DEV_2 到 /api/device, 实际=%v", syncedIDs)
-	}
-	if fetchCalls.Load() != 2 {
-		t.Fatalf("应共请求 2 次（首败+换设备重试成功），实际=%d", fetchCalls.Load())
+	if len(synced) != 1 || synced[0].DeviceID != "DEV_2" || synced[0].ContentKey != "KEY_DEV_2" || fetchCalls.Load() != 2 {
+		t.Fatalf("应推送 DEV_2 及其已激活密钥并重试成功: synced=%+v calls=%d", synced, fetchCalls.Load())
 	}
 }

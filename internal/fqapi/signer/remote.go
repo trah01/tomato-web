@@ -88,7 +88,16 @@ func (r *RemoteSigner) SignURI(target string, q url.Values, cookie string, body 
 // SignURIContext 按完整请求 URL 签名，尊重调用方 context 并受熔断器保护。
 //
 // 熔断或失败时返回 nil，由 FallbackSigner 立即退回纯算。
-func (r *RemoteSigner) SignURIContext(ctx context.Context, target string, q url.Values, cookie string, body []byte) map[string]string {
+func (r *RemoteSigner) SignURIContext(ctx context.Context, target string, _ url.Values, cookie string, body []byte) map[string]string {
+	return r.SignRequest(ctx, target, map[string]string{
+		"cookie":     cookie,
+		"user-agent": defaultAppUA,
+		"accept":     "application/json; charset=utf-8,application/x-protobuf",
+	}, body)
+}
+
+// SignRequest 按实际将发出的 HTTP 请求头调用远程 unidbg 生成签名，确保签发头与电文一致。
+func (r *RemoteSigner) SignRequest(ctx context.Context, target string, headers map[string]string, body []byte) map[string]string {
 	if r == nil || r.BaseURL == "" {
 		return nil
 	}
@@ -102,21 +111,34 @@ func (r *RemoteSigner) SignURIContext(ctx context.Context, target string, q url.
 	defer cancel()
 
 	headerMap := map[string]string{
-		"cookie":     cookie,
+		"cookie":     "",
 		"user-agent": defaultAppUA,
 		"accept":     "application/json; charset=utf-8,application/x-protobuf",
 	}
+	for k, v := range headers {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk == "" || lk == "accept-encoding" {
+			continue
+		}
+		if v != "" || lk == "cookie" {
+			headerMap[lk] = v
+		}
+	}
 	if len(body) > 0 {
-		headerMap["x-ss-stub"] = strings.ToUpper(MD5Hex(string(body)))
-		headerMap["content-type"] = "application/json; charset=utf-8"
+		if headerMap["x-ss-stub"] == "" {
+			headerMap["x-ss-stub"] = strings.ToUpper(MD5HexBytes(body))
+		}
+		if headerMap["content-type"] == "" {
+			headerMap["content-type"] = "application/json; charset=utf-8"
+		}
 	}
 
 	sig, err := r.signWithMap(reqCtx, target, headerMap)
 	if err != nil && shouldFallbackLegacyEndpoint(err) {
 		// 仅在接口不存在/不支持时回退老版本字符串接口，避免网络超时时重复阻塞。
-		hdrStr := "cookie\r\n" + cookie + "\r\nuser-agent\r\n" + defaultAppUA +
-			"\r\naccept\r\napplication/json; charset=utf-8,application/x-protobuf"
-		if s, ok := headerMap["x-ss-stub"]; ok {
+		hdrStr := "cookie\r\n" + headerMap["cookie"] + "\r\nuser-agent\r\n" + headerMap["user-agent"] +
+			"\r\naccept\r\n" + headerMap["accept"]
+		if s, ok := headerMap["x-ss-stub"]; ok && s != "" {
 			hdrStr += "\r\nx-ss-stub\r\n" + s
 		}
 		sig, err = r.signWithString(reqCtx, target, hdrStr)
@@ -131,6 +153,9 @@ func (r *RemoteSigner) SignURIContext(ctx context.Context, target string, q url.
 			r.breaker.RecordFailure(reason)
 		}
 		return nil
+	}
+	if stub := headerMap["x-ss-stub"]; stub != "" && sig["x-ss-stub"] == "" {
+		sig["x-ss-stub"] = stub
 	}
 	if r.breaker != nil {
 		r.breaker.RecordSuccess()

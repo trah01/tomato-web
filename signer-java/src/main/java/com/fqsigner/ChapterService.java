@@ -9,16 +9,34 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.util.Base64;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.zip.GZIPInputStream;
 
 /**
- * 章节内容服务：签名 -> 请求 batch_full -> AES 解密 -> 返回明文。
+ * 章节内容服务：支持单章与批量（一次 batch_full 拉取多章）签名、请求、AES 解密与 HTML 清洗。
  */
 public class ChapterService {
+
+    private static final int MAX_BATCH_SIZE = 30;
+
+    public static final class ChapterData {
+        public final String chapterId;
+        public final String title;
+        public final String txtContent;
+        public final String rawContent;
+        public final int wordCount;
+
+        public ChapterData(String chapterId, String title, String txtContent, String rawContent, int wordCount) {
+            this.chapterId = chapterId;
+            this.title = title;
+            this.txtContent = txtContent;
+            this.rawContent = rawContent;
+            this.wordCount = wordCount;
+        }
+    }
 
     private final Signer signer;
     private final FqConfig cfg;
@@ -30,10 +48,48 @@ public class ChapterService {
         this.keyService = keyService;
     }
 
-    /** 取单章正文。返回 null 表示失败。 */
+    /** 取单章正文。返回 null 表示失败或命中风控。 */
     public String fetchChapter(String bookId, String itemId) throws Exception {
+        String body = requestBatchFull(bookId, itemId);
+        if (body == null) {
+            return null;
+        }
+        return extractAndDecrypt(body, itemId, keyService.getContentKey());
+    }
+
+    /** 单次请求批量拉取多章正文（对齐 fqnovel-unidbg /chapter/batch，大幅降低请求频次）。 */
+    public Map<String, ChapterData> fetchBatch(String bookId, List<String> itemIds) throws Exception {
+        Map<String, ChapterData> out = new LinkedHashMap<>();
+        if (itemIds == null || itemIds.isEmpty()) {
+            return out;
+        }
+        String keyHex = keyService.getContentKey();
+        for (int start = 0; start < itemIds.size(); start += MAX_BATCH_SIZE) {
+            int end = Math.min(start + MAX_BATCH_SIZE, itemIds.size());
+            List<String> chunk = itemIds.subList(start, end);
+            String joined = String.join(",", chunk);
+            String body = requestBatchFull(bookId, joined);
+            if (body == null) {
+                break;
+            }
+            for (String id : chunk) {
+                String html = extractAndDecrypt(body, id, keyHex);
+                if (html == null || html.trim().isEmpty()) {
+                    continue;
+                }
+                String title = extractTitle(html);
+                String plain = stripLeadingTitle(stripHtml(html), title);
+                if (!plain.isEmpty()) {
+                    out.put(id, new ChapterData(id, title, plain, html, countChars(plain)));
+                }
+            }
+        }
+        return out;
+    }
+
+    private String requestBatchFull(String bookId, String itemIdsCsv) throws Exception {
         long ticket = System.currentTimeMillis();
-        Map<String, String> params = cfg.batchFullParams(itemId, bookId, false, ticket);
+        Map<String, String> params = cfg.batchFullParams(itemIdsCsv, bookId, false, ticket);
         String query = buildQuery(params);
         String url = FqConfig.BASE_URL + "/reading/reader/batch_full/v?" + query;
 
@@ -52,7 +108,6 @@ public class ChapterService {
         headers.put("x-tt-store-region", "cn-zj");
         headers.put("x-tt-store-region-src", "did");
 
-        // 先签名，再把签名头合并；签名后不得再改动任何参与签名的头
         Map<String, String> sig = signer.sign(url, headers);
         headers.putAll(sig);
 
@@ -66,19 +121,18 @@ public class ChapterService {
             Log.warn("触发 ILLEGAL_ACCESS，设备可能被限流");
             return null;
         }
-        return extractAndDecrypt(body, itemId);
+        return body;
     }
 
-    private String extractAndDecrypt(String json, String itemId) throws Exception {
-        // 轻量解析：找 "itemId":{... 里的 "content":"..."
+    private String extractAndDecrypt(String json, String itemId, String keyHex) throws Exception {
         String key = "\"" + itemId + "\"";
         int p = json.indexOf(key);
         if (p < 0) {
-            Log.warn("响应里没有该章节: {}", itemId);
             return null;
         }
+        int nextBrace = json.indexOf('}', p);
         int c = json.indexOf("\"content\"", p);
-        if (c < 0) {
+        if (c < 0 || (nextBrace > 0 && c > nextBrace && json.indexOf('{', p) > nextBrace)) {
             return null;
         }
         int q1 = json.indexOf('"', json.indexOf(':', c) + 1);
@@ -90,15 +144,11 @@ public class ChapterService {
             char ch = json.charAt(i);
             if (ch == '\\' && i + 1 < json.length()) {
                 char nx = json.charAt(i + 1);
-                if (nx == '"' || nx == '\\') {
-                    sb.append(nx);
-                    i++;
-                    continue;
-                }
+                if (nx == '"' || nx == '\\') { sb.append(nx); i++; continue; }
                 if (nx == 'n') { sb.append('\n'); i++; continue; }
                 if (nx == 't') { sb.append('\t'); i++; continue; }
                 if (nx == 'r') { sb.append('\r'); i++; continue; }
-                if (nx == 'u') {
+                if (nx == 'u' && i + 6 <= json.length()) {
                     sb.append((char) Integer.parseInt(json.substring(i + 2, i + 6), 16));
                     i += 5;
                     continue;
@@ -112,10 +162,13 @@ public class ChapterService {
             }
             sb.append(ch);
         }
-        return decrypt(sb.toString(), keyService.getContentKey());
+        if (sb.length() == 0) {
+            return null;
+        }
+        return decrypt(sb.toString(), keyHex);
     }
 
-    /** AES-128-CBC 解密：前 16 字节为 IV。keyHex 为与设备绑定的内容密钥。 */
+    /** AES-128-CBC 解密：前 16 字节为 IV。 */
     private String decrypt(String encryptedB64, String keyHex) throws Exception {
         byte[] key = hexToBytes(keyHex);
         byte[] raw = Base64.getDecoder().decode(encryptedB64);
@@ -130,7 +183,6 @@ public class ChapterService {
         Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
         cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new IvParameterSpec(iv));
         byte[] plain = cipher.doFinal(ct);
-        // 正文可能是 gzip 压缩（compressed_status=1）
         if (plain.length > 2 && (plain[0] & 0xFF) == 0x1F && (plain[1] & 0xFF) == 0x8B) {
             try (GZIPInputStream gz = new GZIPInputStream(new ByteArrayInputStream(plain))) {
                 ByteArrayOutputStream bos = new ByteArrayOutputStream();
@@ -143,6 +195,81 @@ public class ChapterService {
             }
         }
         return new String(plain, StandardCharsets.UTF_8);
+    }
+
+    static String extractTitle(String html) {
+        int i = html.indexOf("<h1");
+        if (i < 0) {
+            return "";
+        }
+        int gt = html.indexOf('>', i);
+        int end = html.indexOf("</h1>", gt);
+        if (gt < 0 || end < 0) {
+            return "";
+        }
+        return stripHtml(html.substring(gt + 1, end)).trim();
+    }
+
+    static String stripLeadingTitle(String body, String title) {
+        if (body == null || body.isEmpty() || title == null || title.isEmpty()) {
+            return body;
+        }
+        String want = title.replaceAll("\\s+", "");
+        int ti = 0, i = 0;
+        for (; i < body.length() && ti < want.length(); i++) {
+            char c = body.charAt(i);
+            if (Character.isWhitespace(c)) {
+                continue;
+            }
+            if (c != want.charAt(ti)) {
+                return body;
+            }
+            ti++;
+        }
+        if (ti < want.length()) {
+            return body;
+        }
+        while (i < body.length() && Character.isWhitespace(body.charAt(i))) {
+            i++;
+        }
+        return body.substring(i);
+    }
+
+    static int countChars(String s) {
+        return s.codePointCount(0, s.length());
+    }
+
+    static String stripHtml(String s) {
+        String t = s.replaceAll("(?i)</p\\s*>", "\n")
+                .replaceAll("(?i)<br\\s*/?>", "\n")
+                .replaceAll("(?i)</div\\s*>", "\n")
+                .replaceAll("(?i)</h[1-6]\\s*>", "\n")
+                .replaceAll("(?s)<!\\[CDATA\\[.*?\\]\\]>", "")
+                .replaceAll("(?s)<!--.*?-->", "")
+                .replaceAll("(?s)<script.*?</script>", "")
+                .replaceAll("(?s)<style.*?</style>", "")
+                .replaceAll("<[^>]+>", "")
+                .replace("&nbsp;", " ").replace("&amp;", "&")
+                .replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"");
+        StringBuilder sb = new StringBuilder(t.length());
+        boolean prevNl = false;
+        for (int i = 0; i < t.length(); i++) {
+            char c = t.charAt(i);
+            if (c == '\n' || c == '\r') {
+                if (!prevNl) {
+                    sb.append('\n');
+                    prevNl = true;
+                }
+            } else if (c == ' ' || c == '\t' || c == '\u3000') {
+                if (!prevNl) {
+                    sb.append(c);
+                }
+            } else {
+                sb.append(c);
+                prevNl = false;
+            }
+        }
+        return sb.toString().trim();
     }
 
     private static byte[] httpGet(String urlStr, Map<String, String> headers) throws Exception {
@@ -181,8 +308,7 @@ public class ChapterService {
                     bos.write(buf, 0, n);
                 }
                 return new String(bos.toByteArray(), StandardCharsets.UTF_8);
-            } catch (Exception e) {
-                // 落到明文
+            } catch (Exception ignored) {
             }
         }
         return new String(raw, StandardCharsets.UTF_8);
@@ -197,7 +323,6 @@ public class ChapterService {
         return out;
     }
 
-    /** 按顺序拼查询串，不做额外编码（与原项目白名单逻辑一致）。 */
     private static String buildQuery(Map<String, String> params) {
         StringBuilder sb = new StringBuilder();
         for (Map.Entry<String, String> e : params.entrySet()) {
@@ -209,8 +334,10 @@ public class ChapterService {
         return sb.toString();
     }
 
-    /** 用于 JSON 序列化的最小转义。 */
     static String jsonEscape(String s) {
+        if (s == null) {
+            return "";
+        }
         StringBuilder sb = new StringBuilder(s.length() + 16);
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);

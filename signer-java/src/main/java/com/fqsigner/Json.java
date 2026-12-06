@@ -1,6 +1,8 @@
 package com.fqsigner;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -172,6 +174,60 @@ public final class Json {
                 out.put(key, obj.substring(v, m).trim());
                 k = m;
             }
+        }
+        return out;
+    }
+
+    /** 取指定字段的字符串数组，如 "chapterIds":["1","2"]。 */
+    public static List<String> getStringList(String json, String field) {
+        List<String> out = new ArrayList<>();
+        if (json == null) {
+            return out;
+        }
+        String needle = "\"" + field + "\"";
+        int i = json.indexOf(needle);
+        if (i < 0) {
+            return out;
+        }
+        int colon = json.indexOf(':', i + needle.length());
+        if (colon < 0) {
+            return out;
+        }
+        int p = colon + 1;
+        while (p < json.length() && Character.isWhitespace(json.charAt(p))) {
+            p++;
+        }
+        if (p >= json.length() || json.charAt(p) != '[') {
+            return out;
+        }
+        for (int k = p + 1; k < json.length(); k++) {
+            char c = json.charAt(k);
+            if (c == ']') {
+                break;
+            }
+            if (c != '"') {
+                continue;
+            }
+            StringBuilder item = new StringBuilder();
+            int m = k + 1;
+            while (m < json.length()) {
+                char d = json.charAt(m);
+                if (d == '\\' && m + 1 < json.length()) {
+                    item.append(json.charAt(m + 1));
+                    m += 2;
+                    continue;
+                }
+                if (d == '"') {
+                    break;
+                }
+                item.append(d);
+                m++;
+            }
+            String val = item.toString().trim();
+            if (!val.isEmpty()) {
+                out.add(val);
+            }
+            k = m;
         }
         return out;
     }

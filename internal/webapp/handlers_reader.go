@@ -91,6 +91,36 @@ func (s *App) handleBook(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *App) rateLimitDetail() string {
+	s.signMu.RLock()
+	mode := s.signMode
+	s.signMu.RUnlock()
+	switch mode {
+	case "unidbg":
+		return "番茄 unidbg 签名服务触发风控限流，冷却结束后将自动重试"
+	case "auto":
+		return "取章触发番茄风控限流（unidbg 与本地纯算保底均受限，可能为当前出口 IP 频控），冷却结束后将自动重试"
+	default:
+		return "取章触发番茄风控限流，已自动轮换设备并进入短暂冷却，到时将自动重试"
+	}
+}
+
+func (s *App) upcomingChapters(bookID, itemID string) (web.ChapterMeta, []web.ChapterMeta) {
+	cur := web.ChapterMeta{ItemID: itemID}
+	if s.api == nil || bookID == "" {
+		return cur, nil
+	}
+	chs := s.api.CachedChapters(bookID)
+	for i := range chs {
+		if chs[i].ItemID == itemID {
+			limit := s.prefetch.Batch()
+			end := min(len(chs), i+limit)
+			return chs[i], chs[i+1 : end]
+		}
+	}
+	return cur, nil
+}
+
 func (s *App) handleChapter(w http.ResponseWriter, r *http.Request) {
 	itemID := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/chapter/"), "/")
 	if itemID == "" {
@@ -105,11 +135,12 @@ func (s *App) handleChapter(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
 	defer cancel()
 
-	entry, cached := s.prefetch.Request(bookID, web.ChapterMeta{ItemID: itemID})
+	targetMeta, upcoming := s.upcomingChapters(bookID, itemID)
+	entry, cached := s.prefetch.RequestWithNeighbors(bookID, targetMeta, upcoming)
 	if !cached && s.prefetch.Paused() {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 			"error":       "章节加载失败",
-			"detail":      "连续取章触发了番茄风控，已暂停取章，请稍后再试",
+			"detail":      s.rateLimitDetail(),
 			"rateLimited": "1",
 			"status":      s.prefetch.Status(),
 		})
@@ -124,7 +155,7 @@ func (s *App) handleChapter(w http.ResponseWriter, r *http.Request) {
 		if fqapi.IsRateLimited(err) {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 				"error":       "章节加载失败",
-				"detail":      "番茄签名服务被限流，请稍后重试（连续翻页或批量抓取会触发限制）",
+				"detail":      s.rateLimitDetail(),
 				"rateLimited": "1",
 				"status":      s.prefetch.Status(),
 			})

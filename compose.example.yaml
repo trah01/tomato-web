@@ -61,11 +61,11 @@ services:
       # 设备池：复用已注册的多台设备身份，风控自动换设备、自动补员与自动重置
       FQ_DEVICE_POOL: /app/session/device_pool.json
       FQ_POOL_SIZE: "5"
-      # 后台预取：单次批量取 5 章，2 并发（前台章优先），默认 800ms 间隔
-      FQ_PREFETCH_WINDOW: "3"
-      FQ_PREFETCH_BATCH: "5"
-      FQ_PREFETCH_WORKERS: "2"
-      FQ_PREFETCH_DELAY_MS: "800"
+      # 后台预取：单次批量合并取 15 章，单协程串行（前台章优先），默认 1200ms 间隔防风控
+      FQ_PREFETCH_WINDOW: "5"
+      FQ_PREFETCH_BATCH: "15"
+      FQ_PREFETCH_WORKERS: "1"
+      FQ_PREFETCH_DELAY_MS: "1200"
       # 旧版单设备文件，仅在设备池为空时用于迁移
       FQ_DEVICE_FILE: /app/session/device.json
     volumes:

@@ -163,14 +163,42 @@ func TestRemoteSignerHealth(t *testing.T) {
 
 func TestPureSignerDynamicAIDAndGorgon(t *testing.T) {
 	ps := NewPureSigner()
-	h := ps.SignRawQuery("aid=3040&device_id=123456", []byte(`{"a":1}`), true)
+	h := ps.SignRawQuery("aid=3040&device_id=123456&iid=654321&version_name=6.5.1.32", []byte(`{"a":1}`), false)
 	if h["x-argus"] == "" || h["x-ladon"] == "" || h["x-ss-stub"] == "" {
 		t.Fatalf("缺少基础签名头: %v", h)
 	}
 	if !strings.HasPrefix(h["x-gorgon"], "8404") || len(h["x-gorgon"]) != 44 {
-		t.Fatalf("x-gorgon 格式异常: %q", h["x-gorgon"])
+		t.Fatalf("默认请求也应附带合法 x-gorgon: %q", h["x-gorgon"])
+	}
+	hNoIID := ps.SignRawQuery("aid=3040&device_id=123456&version_name=6.5.1.32", nil, false)
+	hWithIID := ps.SignRawQuery("aid=3040&device_id=123456&iid=7400000000000000002&version_name=6.5.1.32", nil, false)
+	if len(hWithIID["x-argus"]) <= len(hNoIID["x-argus"]) {
+		t.Fatalf("x-argus 应写入 iid(field 16)，实际长度未增长: with=%d without=%d", len(hWithIID["x-argus"]), len(hNoIID["x-argus"]))
 	}
 	if ps.aidFromQuery("q=test&aid=13&offset=0") != 13 {
 		t.Fatalf("应动态解析 aid=13")
 	}
 }
+
+func TestRemoteSignerSignRequestPreservesCallerHeaders(t *testing.T) {
+	var got struct {
+		HeaderMap map[string]string `json:"headerMap"`
+	}
+	rs := newTestRemote(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		_ = json.NewEncoder(w).Encode(map[string]string{"X-Argus": "ok-argus"})
+	})
+	wantUA := "com.dragon.read/65132 (Linux; U; Android 12; zh_CN; MI 12; Build/V417IR;tt-ok/3.12.13.4-tiktok)"
+	hdr := SignRequestWithHeaders(context.Background(), rs, "https://example.com/a?aid=1967", nil, map[string]string{
+		"User-Agent": wantUA,
+		"Cookie":     "store-region=cn-zj; install_id=9002",
+	}, nil)
+	if hdr["x-argus"] != "ok-argus" {
+		t.Fatalf("签名失败: %v", hdr)
+	}
+	if got.HeaderMap["user-agent"] != wantUA || got.HeaderMap["cookie"] != "store-region=cn-zj; install_id=9002" {
+		t.Fatalf("远程签名应透传真实请求头而非硬编码覆盖: %v", got.HeaderMap)
+	}
+}
+
+

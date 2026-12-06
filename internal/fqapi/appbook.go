@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/local/fanqieweb/internal/fqapi/codec"
 	"github.com/local/fanqieweb/internal/fqapi/pool"
@@ -20,45 +21,21 @@ const (
 	appSearchPath     = "/reading/bookapi/search/tab/v"
 	appBookDetailPath = "/reading/bookapi/detail/v"
 	appDirectoryPath  = "/reading/bookapi/directory/all_items/v"
+	bookCacheTTL      = 10 * time.Minute
+	maxCachedBooks    = 32
 )
 
 var fanqieSDKSearch = "https://api.fanqiesdk.com/api/novel/channel/homepage/search/search/v1/"
 
-func appDeviceQuery(extra map[string]string) url.Values {
-	q := url.Values{
-		"ac": {"wifi"}, "channel": {cnChannel}, "aid": {aid}, "app_name": {appName},
-		"version_code": {cnVersionCode}, "version_name": {cnVersionName},
-		"device_platform": {devicePlatform}, "os": {"android"}, "ssmix": {"a"},
-		"device_type": {"FRD-AL10"}, "device_brand": {"honor"}, "language": {"zh"},
-		"os_api": {"28"}, "os_version": {"9"}, "manifest_version_code": {cnVersionCode},
-		"resolution": {"1080*1920"}, "dpi": {"480"}, "update_version_code": {cnVersionCode},
-		"pv_player": {cnVersionCode}, "need_personal_recommend": {"1"}, "player_so_load": {"1"},
-		"is_android_pad_screen": {"0"}, "host_abi": {"arm64-v8a"}, "dragon_device_type": {"phone"},
-		"rom_version": {"FRD-AL10+8.0.0.556(C00)"}, "compliance_status": {"0"},
-	}
-	for k, v := range extra {
-		q.Set(k, v)
-	}
-	return q
-}
-
-func (c *Client) appGetWithSession(ctx context.Context, sess *pool.Session, path string, q url.Values) ([]byte, error) {
+func (c *Client) appGetWithSession(ctx context.Context, sess *pool.Session, path string, extra map[string]string) ([]byte, error) {
 	dev := deviceFromState(&sess.Device)
 	if dev == nil {
 		return nil, errors.New("设备未注册")
 	}
-	q.Set("device_id", dev.DeviceID)
-	q.Set("iid", dev.InstallID)
-
+	q := dev.ReaderQuery(extra)
 	target := baseAPI + path + "?" + q.Encode()
-	hdr := map[string]string{
-		"User-Agent":      appReadUA,
-		"Accept":          "application/json, text/plain, */*",
-		"Accept-Encoding": "gzip",
-	}
-	for k, v := range c.signForURL(ctx, target, q, "", nil) {
-		hdr[k] = v
-	}
+	hdr := dev.ReaderHeaders()
+	c.signRequest(ctx, target, q, hdr, nil)
 
 	raw, status, err := c.doRaw(ctx, http.MethodGet, target, hdr, nil)
 	if err != nil {
@@ -76,8 +53,8 @@ func (c *Client) appGetWithSession(ctx context.Context, sess *pool.Session, path
 // AppSearch 通过番茄 App 书城搜索接口查书（无需网页 msToken/a_bogus）。
 func (c *Client) AppSearch(ctx context.Context, keyword string) ([]web.SearchResult, error) {
 	var results []web.SearchResult
-	err := c.withDeviceSession(ctx, 3, func(sess *pool.Session) error {
-		q := appDeviceQuery(map[string]string{
+	err := c.withDeviceSession(ctx, 2, func(sess *pool.Session) error {
+		raw, err := c.appGetWithSession(ctx, sess, appSearchPath, map[string]string{
 			"bookshelf_search_plan": "4", "offset": "0", "user_is_login": "1",
 			"bookstore_tab": "2", "passback": "0", "query": keyword, "count": "0",
 			"search_source": "1", "clicked_content": "search_history",
@@ -85,7 +62,6 @@ func (c *Client) AppSearch(ctx context.Context, keyword string) ([]web.SearchRes
 			"tab_name": "store", "pad_column_cover": "0",
 			"is_first_enter_search": "false", "gender": "2",
 		})
-		raw, err := c.appGetWithSession(ctx, sess, appSearchPath, q)
 		if err != nil {
 			return err
 		}
@@ -236,9 +212,8 @@ func parseFanqieSDKSearch(raw []byte) ([]web.SearchResult, error) {
 
 // AppBookMeta 通过 App 详情接口取书名与作者（带设备轮询与异常切换）。
 func (c *Client) AppBookMeta(ctx context.Context, bookID string) (title, author string, err error) {
-	err = c.withDeviceSession(ctx, 3, func(sess *pool.Session) error {
-		q := appDeviceQuery(map[string]string{"book_id": bookID})
-		raw, err := c.appGetWithSession(ctx, sess, appBookDetailPath, q)
+	err = c.withDeviceSession(ctx, 2, func(sess *pool.Session) error {
+		raw, err := c.appGetWithSession(ctx, sess, appBookDetailPath, map[string]string{"book_id": bookID})
 		if err != nil {
 			return err
 		}
@@ -250,7 +225,7 @@ func (c *Client) AppBookMeta(ctx context.Context, bookID string) (title, author 
 			return &APIError{Body: string(raw), Msg: "App 书籍详情解析失败"}
 		}
 		if payload.Code != 0 {
-			return &APIError{Body: string(raw), Msg: fmt.Sprintf("App 书籍详情返回 code=%d", payload.Code)}
+			return &APIError{Code: payload.Code, Body: string(raw), Msg: fmt.Sprintf("App 书籍详情返回 code=%d", payload.Code)}
 		}
 		title = firstNonEmpty(string(payload.Data.BookName), string(payload.Data.Title))
 		author = string(payload.Data.Author)
@@ -262,13 +237,12 @@ func (c *Client) AppBookMeta(ctx context.Context, bookID string) (title, author 
 // AppBookDirectory 通过 App 目录接口取书籍信息与章节列表。
 func (c *Client) AppBookDirectory(ctx context.Context, bookID string) (*web.Book, error) {
 	book := &web.Book{BookID: bookID}
-	err := c.withDeviceSession(ctx, 3, func(sess *pool.Session) error {
-		q := appDeviceQuery(map[string]string{
+	err := c.withDeviceSession(ctx, 2, func(sess *pool.Session) error {
+		raw, err := c.appGetWithSession(ctx, sess, appDirectoryPath, map[string]string{
 			"book_type": "0", "item_data_list_md5": "", "catalog_data_md5": "",
 			"book_id": bookID, "book_info_md5": "", "need_version": "true",
 			"need_book_info": "1", "tab_type": "0",
 		})
-		raw, err := c.appGetWithSession(ctx, sess, appDirectoryPath, q)
 		if err != nil {
 			return err
 		}
@@ -322,8 +296,15 @@ func (c *Client) AppBookDirectory(ctx context.Context, bookID string) (*web.Book
 	return book, nil
 }
 
-// BookInfo 取书籍信息与目录：优先免签网页端，网页端缺失时自动回退 App 端。
+// BookInfo 取书籍信息与目录：优先命中内存缓存，未命中时优先免签网页端再回退 App 端。
 func (c *Client) BookInfo(ctx context.Context, bookID string) (*web.Book, error) {
+	c.bookMu.RLock()
+	if cached, ok := c.bookCache[bookID]; ok && cached.book != nil && time.Now().Before(cached.expiresAt) {
+		c.bookMu.RUnlock()
+		return cached.book, nil
+	}
+	c.bookMu.RUnlock()
+
 	webBook, webErr := c.web.BookInfo(ctx, bookID)
 	if webErr == nil && webBook != nil && len(webBook.Chapters) > 0 {
 		if webBook.Title == "" {
@@ -333,6 +314,7 @@ func (c *Client) BookInfo(ctx context.Context, bookID string) (*web.Book, error)
 				webBook.Title, webBook.Author = title, author
 			}
 		}
+		c.storeBookCache(bookID, webBook)
 		return webBook, nil
 	}
 
@@ -346,12 +328,14 @@ func (c *Client) BookInfo(ctx context.Context, bookID string) (*web.Book, error)
 			}
 		}
 		if len(appBook.Chapters) > 0 || appBook.Title != "" {
+			c.storeBookCache(bookID, appBook)
 			return appBook, nil
 		}
 		appErr = errors.New("目录为空")
 	}
 
 	if webBook != nil && len(webBook.Chapters) > 0 {
+		c.storeBookCache(bookID, webBook)
 		return webBook, nil
 	}
 	webReason := "目录为空"
