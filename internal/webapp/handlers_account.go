@@ -174,8 +174,34 @@ func (s *App) handleLogout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": s.fanqie.Mode()})
 }
 
+func decodeLocalRecords(w http.ResponseWriter, r *http.Request) ([]account.LocalRecord, bool) {
+	if r.Method == http.MethodGet {
+		return nil, true
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "GET, POST")
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "仅支持 GET 和 POST"})
+		return nil, false
+	}
+	var req struct {
+		Local []account.LocalRecord `json:"local"`
+	}
+	if r.ContentLength == 0 {
+		return nil, true
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 512*1024)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体不是合法 JSON", err)
+		return nil, false
+	}
+	return req.Local, true
+}
+
 func (s *App) handleShelf(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	locals, ok := decodeLocalRecords(w, r)
+	if !ok {
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 
@@ -184,7 +210,7 @@ func (s *App) handleShelf(w http.ResponseWriter, r *http.Request) {
 		s.accountUnavailable(w)
 		return
 	}
-	books, err := acct.VShelf(ctx)
+	books, decisions, err := acct.VShelfWithLocal(ctx, locals)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{
 			"error":    "获取书架失败",
@@ -194,7 +220,7 @@ func (s *App) handleShelf(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.decodeShelfBooks(books)
-	writeJSON(w, http.StatusOK, map[string]any{"count": len(books), "books": books})
+	writeJSON(w, http.StatusOK, map[string]any{"count": len(books), "books": books, "decisions": decisions})
 }
 
 func (s *App) handleShelfBook(w http.ResponseWriter, r *http.Request) {
@@ -250,6 +276,10 @@ func (s *App) handleShelfBook(w http.ResponseWriter, r *http.Request) {
 
 func (s *App) handleHistory(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	locals, ok := decodeLocalRecords(w, r)
+	if !ok {
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
 
@@ -258,13 +288,13 @@ func (s *App) handleHistory(w http.ResponseWriter, r *http.Request) {
 		s.accountUnavailable(w)
 		return
 	}
-	books, err := acct.ReadHistory(ctx)
+	books, decisions, err := acct.ReadHistoryWithLocal(ctx, locals)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "获取阅读历史失败"})
 		return
 	}
 	s.decodeShelfBooks(books)
-	writeJSON(w, http.StatusOK, map[string]any{"count": len(books), "books": books})
+	writeJSON(w, http.StatusOK, map[string]any{"count": len(books), "books": books, "decisions": decisions})
 }
 
 func (s *App) decodeShelfBooks(books []account.ShelfBook) {
@@ -276,6 +306,7 @@ func (s *App) decodeShelfBooks(books []account.ShelfBook) {
 }
 
 func (s *App) handleProgress(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
 
@@ -294,15 +325,16 @@ func (s *App) handleProgress(w http.ResponseWriter, r *http.Request) {
 
 	if r.Method == http.MethodPost {
 		var req struct {
-			BookID string `json:"bookId"`
-			ItemID string `json:"itemId"`
-			Order  int    `json:"order"`
+			BookID        string `json:"bookId"`
+			ItemID        string `json:"itemId"`
+			Order         int    `json:"order"`
+			ReadTimestamp int64  `json:"readTimestamp"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeErr(w, http.StatusBadRequest, "请求体不是合法 JSON", err)
 			return
 		}
-		if err := acct.UpdateProgress(ctx, req.BookID, req.ItemID, req.Order); err != nil {
+		if err := acct.UpdateProgressAt(ctx, req.BookID, req.ItemID, req.Order, req.ReadTimestamp); err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{
 				"error":  "进度上报失败",
 				"detail": err.Error(),

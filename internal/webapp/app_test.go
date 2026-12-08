@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -57,7 +58,7 @@ func TestSearchAndHomePageRoutes(t *testing.T) {
 		}
 	})
 
-	t.Run("all main pages pin site settings and about script in topbar", func(t *testing.T) {
+	t.Run("all main pages pin site settings, shared client helpers and about script in topbar", func(t *testing.T) {
 		for _, path := range []string{"/", "/search", "/reader"} {
 			req := httptest.NewRequest(http.MethodGet, path, nil)
 			rec := httptest.NewRecorder()
@@ -66,16 +67,23 @@ func TestSearchAndHomePageRoutes(t *testing.T) {
 				t.Fatalf("GET %s status=%d, want 200", path, rec.Code)
 			}
 			body := rec.Body.String()
-			for _, want := range []string{`id="btn-settings"`, `/site-settings.css`, `/settings-about.js`, `/home-settings.js`} {
+			for _, want := range []string{`id="btn-settings"`, `/site-settings.css`, `/client.js`, `/settings-about.js`, `/home-settings.js`} {
 				if !strings.Contains(body, want) {
 					t.Fatalf("GET %s missing %q", path, want)
 				}
+			}
+			if strings.Contains(body, "async function api(") {
+				t.Fatalf("GET %s should reuse /client.js instead of duplicating inline api()", path)
 			}
 		}
 	})
 
 	t.Run("static assets remain reachable at root path", func(t *testing.T) {
-		for _, asset := range []string{"/site-settings.css", "/settings-about.js", "/home-settings.js", "/reader-editor-header.png"} {
+		for _, asset := range []string{
+			"/site-settings.css", "/reader-base.css", "/reader-panels.css",
+			"/client.js", "/account-core.js", "/reader-state.js", "/reader-chapters.js", "/reader-account.js",
+			"/settings-about.js", "/home-settings.js", "/history-sync.js", "/reader-editor-header.png",
+		} {
 			req := httptest.NewRequest(http.MethodGet, asset, nil)
 			rec := httptest.NewRecorder()
 			mux.ServeHTTP(rec, req)
@@ -85,12 +93,26 @@ func TestSearchAndHomePageRoutes(t *testing.T) {
 		}
 	})
 
+	t.Run("home and reader pages load history-sync module for cross-device diff", func(t *testing.T) {
+		for _, path := range []string{"/", "/reader"} {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s status=%d, want 200", path, rec.Code)
+			}
+			if !strings.Contains(rec.Body.String(), `/history-sync.js`) {
+				t.Fatalf("GET %s missing /history-sync.js", path)
+			}
+		}
+	})
+
 	t.Run("reader topbar supports drawer auto-hide on scroll", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/reader", nil)
+		req := httptest.NewRequest(http.MethodGet, "/reader-state.js", nil)
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
-			t.Fatalf("GET /reader status=%d, want 200", rec.Code)
+			t.Fatalf("GET /reader-state.js status=%d, want 200", rec.Code)
 		}
 		body := rec.Body.String()
 		for _, want := range []string{
@@ -99,7 +121,7 @@ func TestSearchAndHomePageRoutes(t *testing.T) {
 			`bar.inert = hidden;`,
 		} {
 			if !strings.Contains(body, want) {
-				t.Fatalf("GET /reader missing drawer toggle %q", want)
+				t.Fatalf("/reader-state.js missing drawer toggle %q", want)
 			}
 		}
 	})
@@ -146,11 +168,17 @@ func TestSearchAndHomePageRoutes(t *testing.T) {
 			`/reader-window-data.js`,
 			`/reader-document.js`,
 			`/reader-editor.js`,
-			`notifyWindowThemeChapterChange()`,
+			`/reader-chapters.js`,
 		} {
 			if !strings.Contains(readerHTML, want) {
 				t.Fatalf("/reader missing %q", want)
 			}
+		}
+		chReq := httptest.NewRequest(http.MethodGet, "/reader-chapters.js", nil)
+		chRec := httptest.NewRecorder()
+		mux.ServeHTTP(chRec, chReq)
+		if !strings.Contains(chRec.Body.String(), `notifyWindowThemeChapterChange()`) {
+			t.Fatal("/reader-chapters.js missing notifyWindowThemeChapterChange()")
 		}
 	})
 }
@@ -277,6 +305,139 @@ func TestRateLimitDetailReflectsActiveSignMode(t *testing.T) {
 	srv.signMode = "unidbg"
 	if !strings.Contains(srv.rateLimitDetail(), "unidbg") {
 		t.Fatalf("unidbg 模式应指明签名服务限流: %s", srv.rateLimitDetail())
+	}
+}
+
+type fakeWindow struct {
+	frameless  bool
+	fullscreen bool
+	maximised  bool
+	minimised  int
+	closed     int
+	darkTheme  bool
+	bg         [3]uint8
+}
+
+func (f *fakeWindow) Frameless() bool               { return f.frameless }
+func (f *fakeWindow) IsFullscreen() bool            { return f.fullscreen }
+func (f *fakeWindow) SetFullscreen(on bool) bool    { f.fullscreen = on; return f.fullscreen }
+func (f *fakeWindow) ToggleFullscreen() bool        { f.fullscreen = !f.fullscreen; return f.fullscreen }
+func (f *fakeWindow) IsMaximised() bool             { return f.maximised }
+func (f *fakeWindow) ToggleMaximise() bool          { f.maximised = !f.maximised; return f.maximised }
+func (f *fakeWindow) Minimise()                     { f.minimised++ }
+func (f *fakeWindow) CloseWindow()                  { f.closed++ }
+func (f *fakeWindow) SetDarkTheme(dark bool)        { f.darkTheme = dark }
+func (f *fakeWindow) SetBackground(r, g, b uint8)   { f.bg = [3]uint8{r, g, b} }
+
+func TestDesktopStartupRestoresAccountBeforeAsyncWarmup(t *testing.T) {
+	dir := t.TempDir()
+	// 复现旧配置中 fanqie.mode 仍为 browser、且窗口首帧先于异步 warmup 请求 /api/account 的场景
+	st := sitesettings.New(filepath.Join(dir, "settings.json"))
+	if err := st.Load(); err != nil {
+		t.Fatalf("Load settings: %v", err)
+	}
+	if err := st.SetFanqieMode(sitesettings.ModeBrowser); err != nil {
+		t.Fatalf("SetFanqieMode: %v", err)
+	}
+	acctRaw := `{"user":{"id":"9527","name":"桌面读者","isVip":true},"domain":"fanqienovel.com","cookie":"sessionid=desk9527"}`
+	if err := os.WriteFile(filepath.Join(dir, "account.json"), []byte(acctRaw), 0o600); err != nil {
+		t.Fatalf("write account.json: %v", err)
+	}
+
+	app, err := New(context.Background(), Config{
+		DataDir: dir,
+		Desktop: true,
+	})
+	if err != nil {
+		t.Fatalf("New desktop app: %v", err)
+	}
+	defer app.Close()
+
+	// 不调用 StartBackground，直接模拟窗口首帧请求 GET /api/account
+	req := httptest.NewRequest(http.MethodGet, "/api/account", nil)
+	rec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/account status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var got struct {
+		Mode     string `json:"mode"`
+		LoggedIn bool   `json:"loggedIn"`
+		User     struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"user"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal /api/account: %v", err)
+	}
+	if !got.LoggedIn || got.Mode != sitesettings.ModeServer || got.User.Name != "桌面读者" {
+		t.Fatalf("GET /api/account on startup = %+v, want loggedIn=true mode=server user=桌面读者", got)
+	}
+}
+
+func TestDesktopHTMLInjectionAndWindowEndpoint(t *testing.T) {
+	fw := &fakeWindow{frameless: true}
+	srv := &App{desktop: true, window: fw}
+	mux := http.NewServeMux()
+	srv.routes(mux)
+
+	// 根路径 `/` 由 Wails 自动注入 runtime.js，不应重复注入，但应注入桌面属性与 /desktop-window.js
+	rootReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	rootRec := httptest.NewRecorder()
+	mux.ServeHTTP(rootRec, rootReq)
+	rootBody := rootRec.Body.String()
+	for _, want := range []string{`data-desktop="1"`, `data-desktop-frameless="1"`, `/desktop-window.js`} {
+		if !strings.Contains(rootBody, want) {
+			t.Fatalf("GET / missing %q", want)
+		}
+	}
+	if strings.Contains(rootBody, `/wails/runtime.js`) {
+		t.Fatal("GET / should not duplicate /wails/runtime.js")
+	}
+
+	// 子页面 `/reader`、`/search`、`/usage` 需补齐 /wails/ipc.js 与 /wails/runtime.js 以支持无框拖拽、缩放及窗口控制
+	for _, p := range []string{"/reader", "/search", "/usage"} {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		body := rec.Body.String()
+		ipcIdx := strings.Index(body, `/wails/ipc.js`)
+		rtIdx := strings.Index(body, `/wails/runtime.js`)
+		if ipcIdx < 0 || rtIdx < 0 || ipcIdx > rtIdx {
+			t.Fatalf("GET %s expected /wails/ipc.js before /wails/runtime.js (ipc=%d rt=%d)", p, ipcIdx, rtIdx)
+		}
+		if !strings.Contains(body, `/desktop-window.js`) {
+			t.Fatalf("GET %s missing /desktop-window.js", p)
+		}
+	}
+
+	// /desktop-window.js 静态资源可访问
+	jsReq := httptest.NewRequest(http.MethodGet, "/desktop-window.js", nil)
+	jsRec := httptest.NewRecorder()
+	mux.ServeHTTP(jsRec, jsReq)
+	if jsRec.Code != http.StatusOK || jsRec.Body.Len() == 0 {
+		t.Fatalf("GET /desktop-window.js status=%d len=%d", jsRec.Code, jsRec.Body.Len())
+	}
+
+	// POST /api/app/window 切换全屏、最大化、主题色与关闭
+	for _, tc := range []struct {
+		body  string
+		check func() bool
+		desc  string
+	}{
+		{`{"action":"toggle-fullscreen"}`, func() bool { return fw.fullscreen }, "toggle-fullscreen on"},
+		{`{"action":"toggle-maximize"}`, func() bool { return fw.maximised }, "toggle-maximize on"},
+		{`{"action":"minimize"}`, func() bool { return fw.minimised == 1 }, "minimize"},
+		{`{"action":"sync-theme","dark":true,"bg":"#16181c"}`, func() bool { return fw.darkTheme && fw.bg == [3]uint8{0x16, 0x18, 0x1c} }, "sync-theme"},
+		{`{"action":"close"}`, func() bool { return fw.closed == 1 }, "close"},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/app/window", strings.NewReader(tc.body))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !tc.check() {
+			t.Fatalf("POST /api/app/window (%s) status=%d body=%s", tc.desc, rec.Code, rec.Body.String())
+		}
 	}
 }
 

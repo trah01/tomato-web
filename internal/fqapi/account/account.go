@@ -73,6 +73,7 @@ type Account struct {
 	jar       *cookiejar.Jar
 	user      *UserInfo
 	storePath string
+	baseURL   string
 	ua        string
 	lastErr   string
 }
@@ -83,9 +84,18 @@ func New(storePath string) *Account {
 	return &Account{
 		jar:       jar,
 		storePath: storePath,
+		baseURL:   baseWeb,
 		client:    &http.Client{Timeout: 25 * time.Second, Jar: jar},
 		ua:        browserUA,
 	}
+}
+
+func (a *Account) endpoint(p string) string {
+	base := a.baseURL
+	if base == "" {
+		base = baseWeb
+	}
+	return base + p
 }
 
 type savedSession struct {
@@ -94,20 +104,70 @@ type savedSession struct {
 	Cookie string    `json:"cookie"`
 }
 
-// Load 从磁盘恢复会话，返回仍在有效期的用户（失败或未登录返回 nil）。
-func (a *Account) Load(ctx context.Context) *UserInfo {
-	if a.storePath == "" {
+// RestoreSaved 仅从磁盘同步恢复上次保存的 Cookie 与用户信息（不发起网络请求），
+// 确保桌面端首帧渲染时即可识别已登录状态，避免与后台异步预热产生竞态。
+func (a *Account) RestoreSaved() *UserInfo {
+	sv, ok := a.readSavedSession()
+	if !ok {
 		return nil
+	}
+	a.setCookieHeader(sv.Cookie)
+	if sv.User != nil && sv.User.ID != "" {
+		a.mu.Lock()
+		a.user = sv.User
+		a.mu.Unlock()
+		return sv.User
+	}
+	return nil
+}
+
+func (a *Account) readSavedSession() (savedSession, bool) {
+	if a == nil || a.storePath == "" {
+		return savedSession{}, false
 	}
 	raw, err := os.ReadFile(a.storePath)
 	if err != nil {
-		return nil
+		return savedSession{}, false
 	}
 	var sv savedSession
-	if err := json.Unmarshal(raw, &sv); err != nil || sv.Cookie == "" {
+	if err := json.Unmarshal(raw, &sv); err != nil {
+		return savedSession{}, false
+	}
+	sv.Cookie = cleanCookieRaw(sv.Cookie)
+	if sv.Cookie == "" {
+		return savedSession{}, false
+	}
+	return sv, true
+}
+
+// Load 从磁盘恢复并向上游校验会话；网络临时异常时保留本地已恢复的登录态，仅在上游明确返回未登录时清理。
+func (a *Account) Load(ctx context.Context) *UserInfo {
+	sv, ok := a.readSavedSession()
+	if !ok {
 		return nil
 	}
-	return a.AttachCookie(ctx, sv.Cookie)
+	a.setCookieHeader(sv.Cookie)
+	if a.User() == nil && sv.User != nil && sv.User.ID != "" {
+		a.mu.Lock()
+		a.user = sv.User
+		a.mu.Unlock()
+	}
+	u, err := a.fetchUserInfo(ctx)
+	if err != nil {
+		// 启动时断网或瞬时超时：保留本地已恢复的账号信息与 Cookie
+		return a.User()
+	}
+	if u == nil {
+		// 上游明确返回未登录（Cookie 已过期失效），清理本地缓存
+		_ = a.Logout()
+		return nil
+	}
+	a.mu.Lock()
+	a.user = u
+	a.lastErr = ""
+	a.mu.Unlock()
+	_ = a.Save()
+	return u
 }
 
 // AttachCookie 用外部提供的 Cookie 恢复会话（不读不写磁盘）。
@@ -214,7 +274,18 @@ func (a *Account) cookieHeader() string {
 	return strings.Join(parts, "; ")
 }
 
+func cleanCookieRaw(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if len(raw) >= 7 && strings.EqualFold(raw[:7], "cookie:") {
+		raw = strings.TrimSpace(raw[7:])
+	}
+	raw = strings.ReplaceAll(raw, "\r", "")
+	raw = strings.ReplaceAll(raw, "\n", "; ")
+	return strings.TrimSpace(raw)
+}
+
 func (a *Account) setCookieHeader(raw string) {
+	raw = cleanCookieRaw(raw)
 	u, _ := url.Parse(baseWeb + "/")
 	var cs []*http.Cookie
 	for _, seg := range strings.Split(raw, ";") {

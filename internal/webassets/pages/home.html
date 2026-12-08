@@ -370,68 +370,11 @@
   <div class="account-body" id="home-settings-body"></div>
 </dialog>
 
+<script src="/client.js"></script>
+<script src="/account-core.js"></script>
 <script>
-const $ = s => document.querySelector(s);
-const $$ = s => [...document.querySelectorAll(s)];
+initPageThemeToggle("#btn-theme");
 
-function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
-function el(tag, attrs, kids){
-  const n=document.createElement(tag);
-  if(attrs) for(const k in attrs){
-    if(k==="class") n.className=attrs[k];
-    else if(k==="text") n.textContent=attrs[k];
-    else if(k.startsWith("on")) n.addEventListener(k.slice(2), attrs[k]);
-    else n.setAttribute(k, attrs[k]);
-  }
-  if(kids!=null){
-    if(Array.isArray(kids)) kids.forEach(c=>c&&n.appendChild(c));
-    else if(typeof kids==="string") n.textContent=kids;
-    else n.appendChild(kids);
-  }
-  return n;
-}
-async function api(p,options){
-  const opts=Object.assign({},options);
-  const headers=new Headers(opts.headers||{});
-  if(!headers.has("X-FQ-Cookie")){
-    const saved=localStorage.getItem(FQ_COOKIE_KEY);
-    if(saved) headers.set("X-FQ-Cookie",saved);
-  }
-  opts.headers=headers;
-  const r=await fetch(p,opts);
-  const j=await r.json().catch(()=>({error:"响应异常"}));
-  if(!r.ok) throw new Error(j.detail||j.error||("HTTP "+r.status));
-  // 番茄账号选择「仅当前浏览器保存」时，服务端把 Cookie 交回浏览器保管
-  if(j&&j.cookie){ try{ localStorage.setItem(FQ_COOKIE_KEY,j.cookie); }catch(e){} }
-  return j;
-}
-const FQ_COOKIE_KEY="fq-fanqie-cookie";
-
-/* 主题 */
-(function(){
-  const button=$("#btn-theme");
-  const root=document.documentElement;
-  function applyTheme(theme){
-    root.dataset.theme=theme;
-    const label=theme==="dark"?"切换到浅色模式":"切换到深色模式";
-    button.title=label;
-    button.setAttribute("aria-label",label);
-  }
-  applyTheme(localStorage.getItem("fq-theme")||"light");
-  button.onclick=()=>{
-    const theme=root.dataset.theme==="dark"?"light":"dark";
-    applyTheme(theme);
-    localStorage.setItem("fq-theme",theme);
-  };
-})();
-
-/* 数字格式化 */
-function fmtNum(n){
-  n=Number(n)||0;
-  if(n>=100000000) return (n/100000000).toFixed(1)+"亿";
-  if(n>=10000) return (n/10000).toFixed(1)+"万";
-  return String(n);
-}
 function fmtTime(ts){
   if(!ts) return "-";
   const d=new Date(ts*1000), now=new Date();
@@ -633,7 +576,7 @@ function renderUpdates(list){
   body.textContent="";
   list.forEach(u=>{
     const tr=el("tr",{onclick:()=>{
-      location.assign(readerURL({book:u.bookId, chapter:u.itemId}));
+      location.assign(readerURL({book:u.bookId, chapter:u.itemId, jump:"1"}));
     }});
     const tdCat=el("td",{class:"hide-sm"});
     tdCat.appendChild(el("span",{class:"upd-cat",text:u.category||""}));
@@ -667,6 +610,7 @@ loadPeakRank();
   }
 })();
 </script>
+<script defer src="/history-sync.js"></script>
 <script defer src="/home-account.js"></script>
 <script defer src="/settings-about.js"></script>
 <script defer src="/home-settings.js"></script>

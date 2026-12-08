@@ -7,10 +7,10 @@ import (
 	"strings"
 )
 
-//go:embed pages/*.html styles/*.css scripts/*.js images/*.png
+//go:embed pages/*.html styles/*.css scripts/*.js scripts/common/*.js scripts/desktop/*.js scripts/reader/*.js sync/*.js images/*.png
 var rawFS embed.FS
 
-var assetDirs = []string{"styles", "scripts", "images", "pages"}
+var assetDirs = []string{"styles", "scripts", "scripts/common", "scripts/desktop", "scripts/reader", "sync", "images", "pages"}
 
 // StaticFS 返回扁平化的静态资源文件系统，使 /site-settings.css、/home-settings.js
 // 和各类图片保持原有的根路径访问方式。

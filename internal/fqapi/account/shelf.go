@@ -8,14 +8,22 @@ import (
 	"time"
 )
 
-func (a *Account) shelfBookIDs(ctx context.Context) ([]string, error) {
+const multidetailBatchSize = 50
+
+type shelfEntry struct {
+	BookID        string
+	Progress      Progress
+	HasProgressID bool
+}
+
+func (a *Account) shelfEntries(ctx context.Context) ([]shelfEntry, error) {
 	if err := a.requireLogin(); err != nil {
 		return nil, err
 	}
 
 	q := appQuery()
 	q.Set("iid", "0")
-	raw, status, err := a.get(ctx, baseWeb+shelfInfoPath+"?"+q.Encode())
+	raw, status, err := a.get(ctx, a.endpoint(shelfInfoPath)+"?"+q.Encode())
 	if err != nil {
 		return nil, err
 	}
@@ -28,7 +36,11 @@ func (a *Account) shelfBookIDs(ctx context.Context) ([]string, error) {
 		Msg  string `json:"message"`
 		Data struct {
 			Shelf []struct {
-				BookID string `json:"book_id"`
+				BookID         string      `json:"book_id"`
+				ItemID         string      `json:"item_id"`
+				LastReadItemID string      `json:"last_read_item_id"`
+				ReadTimestamp  json.Number `json:"read_timestamp"`
+				ReadTime       json.Number `json:"read_time"`
 			} `json:"book_shelf_info"`
 		} `json:"data"`
 	}
@@ -38,11 +50,33 @@ func (a *Account) shelfBookIDs(ctx context.Context) ([]string, error) {
 	if status != http.StatusOK || jr.Code == nil || *jr.Code != 0 {
 		return nil, &APIError{Status: status, Body: string(raw), Msg: firstNonEmpty(jr.Msg, "获取书架失败")}
 	}
-	ids := make([]string, 0, len(jr.Data.Shelf))
+	entries := make([]shelfEntry, 0, len(jr.Data.Shelf))
 	for _, book := range jr.Data.Shelf {
-		if book.BookID != "" {
-			ids = append(ids, book.BookID)
+		if book.BookID == "" {
+			continue
 		}
+		itemID := firstNonEmpty(book.LastReadItemID, book.ItemID)
+		ts := NormalizeTimestampSec(numToInt64(book.ReadTimestamp))
+		if ts == 0 {
+			ts = NormalizeTimestampSec(numToInt64(book.ReadTime))
+		}
+		entries = append(entries, shelfEntry{
+			BookID:        book.BookID,
+			HasProgressID: validItemID(itemID),
+			Progress:      Progress{BookID: book.BookID, ItemID: itemID, ReadTimestamp: ts},
+		})
+	}
+	return entries, nil
+}
+
+func (a *Account) shelfBookIDs(ctx context.Context) ([]string, error) {
+	entries, err := a.shelfEntries(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(entries))
+	for _, e := range entries {
+		ids = append(ids, e.BookID)
 	}
 	return ids, nil
 }
@@ -60,7 +94,7 @@ func (a *Account) AddShelfBook(ctx context.Context, bookID string) error {
 	}
 	q := appQuery()
 	q.Set("iid", "0")
-	raw, status, err := a.postJSON(ctx, baseWeb+shelfAddPath+"?"+q.Encode(), map[string]any{
+	raw, status, err := a.postJSON(ctx, a.endpoint(shelfAddPath)+"?"+q.Encode(), map[string]any{
 		"identify_data": []map[string]any{{
 			"book_id": bookID, "book_type": 0, "asterisked": false, "modify_time": time.Now().UnixMilli(),
 		}},
@@ -80,23 +114,45 @@ func (a *Account) AddShelfBook(ctx context.Context, bookID string) error {
 
 // VShelf 返回云端书架（含当前章节与阅读进度）。
 func (a *Account) VShelf(ctx context.Context) ([]ShelfBook, error) {
-	ids, err := a.shelfBookIDs(ctx)
+	books, _, err := a.VShelfWithLocal(ctx, nil)
+	return books, err
+}
+
+// VShelfWithLocal 返回与本地历史 Diff 合并后的云端书架。
+func (a *Account) VShelfWithLocal(ctx context.Context, locals []LocalRecord) ([]ShelfBook, []DiffDecision, error) {
+	entries, err := a.shelfEntries(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	books := make([]ShelfBook, 0, len(ids))
-	if len(ids) == 0 {
-		return books, nil
+	books := make([]ShelfBook, 0, len(entries))
+	if len(entries) == 0 {
+		return books, nil, nil
 	}
 	progress, _ := a.readProgressMap(ctx)
+	localMap := indexLocalRecords(locals)
 
-	for _, id := range ids {
-		p := progress[id]
-		books = append(books, ShelfBook{
-			BookID:        id,
-			LastReadItem:  p.ItemID,
-			ReadTimestamp: p.ReadTimestamp,
-		})
+	ids := make([]string, 0, len(entries))
+	decisions := make([]DiffDecision, 0, len(entries))
+	for _, entry := range entries {
+		ids = append(ids, entry.BookID)
+		cloudProg := progress[entry.BookID]
+		if entry.HasProgressID && shouldReplaceProgress(cloudProg, entry.Progress) {
+			cloudProg = entry.Progress
+		}
+		loc := localMap[entry.BookID]
+		d := DiffBookProgress(cloudProg, loc)
+		if d.Winner != "none" {
+			decisions = append(decisions, d)
+		}
+		sb := ShelfBook{
+			BookID:        entry.BookID,
+			LastReadItem:  d.ItemID,
+			ReadTimestamp: d.ReadTimestamp,
+		}
+		if d.Winner == "local" || d.Winner == "same" {
+			sb.ChapterTitle = loc.ChapterTitle
+		}
+		books = append(books, sb)
 	}
 
 	simple := a.bookSimpleInfo(ctx, ids)
@@ -111,7 +167,8 @@ func (a *Account) VShelf(ctx context.Context) ([]ShelfBook, error) {
 	}
 
 	a.fillChapterTitles(ctx, books)
-	return books, nil
+	a.backfillNewerLocal(ctx, decisions)
+	return books, decisions, nil
 }
 
 type simpleInfo struct {
@@ -124,7 +181,7 @@ type simpleInfo struct {
 
 func (a *Account) bookSimpleInfo(ctx context.Context, ids []string) map[string]simpleInfo {
 	out := map[string]simpleInfo{}
-	raw, _, err := a.postJSON(ctx, baseWeb+"/api/book/simple/info", map[string]any{"book_ids": ids})
+	raw, _, err := a.postJSON(ctx, a.endpoint("/api/book/simple/info"), map[string]any{"book_ids": ids})
 	if err != nil || len(raw) == 0 {
 		return out
 	}
@@ -156,19 +213,33 @@ func (a *Account) bookSimpleInfo(ctx context.Context, ids []string) map[string]s
 }
 
 func (a *Account) fillChapterTitles(ctx context.Context, books []ShelfBook) {
+	idx := make(map[string]int, len(books))
+	for i, b := range books {
+		idx[b.BookID] = i
+	}
+	for start := 0; start < len(books); start += multidetailBatchSize {
+		end := start + multidetailBatchSize
+		if end > len(books) {
+			end = len(books)
+		}
+		a.fillChapterTitlesBatch(ctx, books, books[start:end], idx)
+	}
+}
+
+func (a *Account) fillChapterTitlesBatch(ctx context.Context, all []ShelfBook, batch []ShelfBook, idx map[string]int) {
 	type ref struct {
 		BookID string `json:"book_id"`
 		ItemID string `json:"item_id"`
 	}
-	refs := make([]ref, 0, len(books))
-	for _, b := range books {
+	refs := make([]ref, 0, len(batch))
+	for _, b := range batch {
 		item := b.LastReadItem
-		if item == "" {
+		if !validItemID(item) {
 			item = "0"
 		}
 		refs = append(refs, ref{BookID: b.BookID, ItemID: item})
 	}
-	raw, _, err := a.postJSON(ctx, baseWeb+"/api/bookshelf/multidetail", map[string]any{"books": refs})
+	raw, _, err := a.postJSON(ctx, a.endpoint("/api/bookshelf/multidetail"), map[string]any{"books": refs})
 	if err != nil || len(raw) == 0 {
 		return
 	}
@@ -189,33 +260,29 @@ func (a *Account) fillChapterTitles(ctx context.Context, books []ShelfBook) {
 	if err := json.Unmarshal(raw, &jr); err != nil {
 		return
 	}
-	idx := make(map[string]int, len(books))
-	for i, b := range books {
-		idx[b.BookID] = i
-	}
 	for _, d := range jr.Data.DetailList {
 		i, ok := idx[d.BookID]
 		if !ok {
 			continue
 		}
 		if d.BookName != "" {
-			books[i].Title = d.BookName
+			all[i].Title = d.BookName
 		}
 		if d.AuthorName != "" {
-			books[i].Author = d.AuthorName
+			all[i].Author = d.AuthorName
 		}
 		if d.ThumbURL != "" {
-			books[i].Cover = d.ThumbURL
+			all[i].Cover = d.ThumbURL
 		}
-		books[i].ChapterTitle = d.ItemShowName
-		if d.ItemID != "" {
-			books[i].LastReadItem = d.ItemID
+		// 仅当书籍确有已读章节时填充章节名，避免未读书籍被 multidetail 误标为最新连载章或 "0"
+		if validItemID(all[i].LastReadItem) && d.ItemShowName != "" {
+			all[i].ChapterTitle = d.ItemShowName
 		}
 		if n := int(numToInt64(d.SerialCount)); n > 0 {
-			books[i].SerialCount = n
+			all[i].SerialCount = n
 		}
 		if d.CreateState != "" {
-			books[i].CreationState = d.CreateState
+			all[i].CreationState = d.CreateState
 		}
 	}
 }
