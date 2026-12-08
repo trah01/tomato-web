@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,46 +20,107 @@ import (
 	"github.com/local/fanqieweb/internal/webassets"
 )
 
-func (s *App) handleHomePage(w http.ResponseWriter, _ *http.Request) {
-	s.serveHTMLPage(w, "home.html", "首页未构建", "no-cache")
+// WindowState 描述桌面窗口当前状态。
+type WindowState struct {
+	Desktop    bool   `json:"desktop"`
+	Frameless  bool   `json:"frameless"`
+	OS         string `json:"os"`
+	Fullscreen bool   `json:"fullscreen"`
+	Maximised  bool   `json:"maximised"`
 }
 
-func (s *App) handleSearchPage(w http.ResponseWriter, _ *http.Request) {
-	s.serveHTMLPage(w, "search.html", "搜索页面缺失", "no-cache")
+// WindowController 抽象桌面端原生窗口操作，保持 webapp 与 Wails 依赖解耦。
+type WindowController interface {
+	Frameless() bool
+	IsFullscreen() bool
+	SetFullscreen(fullscreen bool) bool
+	ToggleFullscreen() bool
+	IsMaximised() bool
+	ToggleMaximise() bool
+	Minimise()
+	CloseWindow()
+	SetDarkTheme(dark bool)
+	SetBackground(r, g, b uint8)
 }
 
-func (s *App) handleReaderPage(w http.ResponseWriter, _ *http.Request) {
-	s.serveHTMLPage(w, "index.html", "阅读器页面缺失", "no-cache")
+func (s *App) handleHomePage(w http.ResponseWriter, r *http.Request) {
+	s.serveHTMLPage(w, r, "home.html", "首页未构建", "no-cache")
 }
 
-func (s *App) handleUsagePage(w http.ResponseWriter, _ *http.Request) {
-	s.serveHTMLPage(w, "usage.html", "使用说明页面缺失", "no-cache")
+func (s *App) handleSearchPage(w http.ResponseWriter, r *http.Request) {
+	s.serveHTMLPage(w, r, "search.html", "搜索页面缺失", "no-cache")
 }
 
-func (s *App) handleLoginPage(w http.ResponseWriter, _ *http.Request) {
-	s.writeLoginPage(w)
+func (s *App) handleReaderPage(w http.ResponseWriter, r *http.Request) {
+	s.serveHTMLPage(w, r, "index.html", "阅读器页面缺失", "no-cache")
+}
+
+func (s *App) handleUsagePage(w http.ResponseWriter, r *http.Request) {
+	s.serveHTMLPage(w, r, "usage.html", "使用说明页面缺失", "no-cache")
+}
+
+func (s *App) handleLoginPage(w http.ResponseWriter, r *http.Request) {
+	s.serveHTMLPage(w, r, "login.html", "登录页面缺失", "no-store")
 }
 
 func (s *App) writeLoginPage(w http.ResponseWriter) {
-	s.serveHTMLPage(w, "login.html", "登录页面缺失", "no-store")
+	s.serveHTMLPage(w, nil, "login.html", "登录页面缺失", "no-store")
 }
 
-func (s *App) serveHTMLPage(w http.ResponseWriter, name, errMsg, cacheControl string) {
+func (s *App) serveHTMLPage(w http.ResponseWriter, r *http.Request, name, errMsg, cacheControl string) {
 	raw, err := webassets.ReadPage(name)
 	if err != nil {
 		http.Error(w, errMsg, http.StatusInternalServerError)
 		return
 	}
-	if s.desktop && runtime.GOOS == "darwin" {
-		raw = injectDesktopMacAttr(raw)
+	if s.desktop {
+		frameless := runtime.GOOS != "darwin"
+		if s.window != nil {
+			frameless = s.window.Frameless()
+		}
+		injectRuntime := r != nil && !isWailsAutoInjectedPath(r.URL.Path)
+		raw = injectDesktopHTML(raw, runtime.GOOS, frameless, injectRuntime)
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", cacheControl)
 	_, _ = w.Write(raw)
 }
 
+func isWailsAutoInjectedPath(p string) bool {
+	return p == "" || strings.HasSuffix(p, "/") || strings.HasSuffix(p, "/index.html")
+}
+
 func injectDesktopMacAttr(raw []byte) []byte {
 	return bytes.Replace(raw, []byte("<html "), []byte(`<html data-desktop-mac="1" `), 1)
+}
+
+func injectDesktopHTML(raw []byte, goos string, frameless, injectRuntime bool) []byte {
+	var attrs strings.Builder
+	attrs.WriteString(`<html data-desktop="1" `)
+	if goos == "darwin" {
+		attrs.WriteString(`data-desktop-mac="1" `)
+	}
+	if frameless {
+		attrs.WriteString(`data-desktop-frameless="1" `)
+	}
+	out := bytes.Replace(raw, []byte("<html "), []byte(attrs.String()), 1)
+
+	var headExtra strings.Builder
+	if injectRuntime {
+		// Wails AssetServer 仅在 `/` 或 `*/index.html` 自动注入 IPC 与 Runtime，
+		// 多页跳转到 `/reader`、`/search`、`/usage` 时需在此补齐以保持拖拽与边缘缩放生效。
+		headExtra.WriteString(`<script src="/wails/ipc.js"></script><script src="/wails/runtime.js"></script>`)
+	}
+	if !bytes.Contains(out, []byte("/site-settings.css")) {
+		headExtra.WriteString(`<link rel="stylesheet" href="/site-settings.css">`)
+	}
+	if headExtra.Len() > 0 {
+		out = bytes.Replace(out, []byte("<head>"), []byte("<head>\n"+headExtra.String()), 1)
+	}
+	if !bytes.Contains(out, []byte("/desktop-window.js")) {
+		out = bytes.Replace(out, []byte("</body>"), []byte(`<script defer src="/desktop-window.js"></script>`+"\n</body>"), 1)
+	}
+	return out
 }
 
 func loadFontMap(dec *font.Decoder, preferred, dataDir string) (string, error) {
@@ -185,4 +247,84 @@ func (s *App) handleOpenURL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *App) windowState() WindowState {
+	st := WindowState{
+		Desktop: s.desktop,
+		OS:      runtime.GOOS,
+	}
+	if s.desktop && s.window != nil {
+		st.Frameless = s.window.Frameless()
+		st.Fullscreen = s.window.IsFullscreen()
+		st.Maximised = s.window.IsMaximised()
+	}
+	return st
+}
+
+// handleWindow 查询或控制桌面端原生窗口（全屏、最大化、最小化、关闭、明暗配色同步）。
+// GET|POST /api/app/window
+func (s *App) handleWindow(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method == http.MethodGet {
+		writeJSON(w, http.StatusOK, s.windowState())
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "仅支持 GET 和 POST"})
+		return
+	}
+	if !s.desktop || s.window == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "当前不是桌面窗口模式"})
+		return
+	}
+	var req struct {
+		Action string `json:"action"`
+		Dark   *bool  `json:"dark,omitempty"`
+		Bg     string `json:"bg,omitempty"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求内容无效"})
+		return
+	}
+	switch req.Action {
+	case "minimize":
+		s.window.Minimise()
+	case "toggle-maximize":
+		s.window.ToggleMaximise()
+	case "fullscreen":
+		s.window.SetFullscreen(true)
+	case "unfullscreen":
+		s.window.SetFullscreen(false)
+	case "toggle-fullscreen":
+		s.window.ToggleFullscreen()
+	case "sync-theme":
+		if req.Dark != nil {
+			s.window.SetDarkTheme(*req.Dark)
+		}
+		if red, green, blue, ok := parseHexColor(req.Bg); ok {
+			s.window.SetBackground(red, green, blue)
+		}
+	case "close":
+		s.window.CloseWindow()
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "不支持的窗口动作"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":    true,
+		"state": s.windowState(),
+	})
+}
+
+func parseHexColor(raw string) (uint8, uint8, uint8, bool) {
+	s := strings.TrimPrefix(strings.TrimSpace(raw), "#")
+	if len(s) != 6 {
+		return 0, 0, 0, false
+	}
+	v, err := strconv.ParseUint(s, 16, 32)
+	if err != nil {
+		return 0, 0, 0, false
+	}
+	return uint8(v >> 16), uint8(v >> 8), uint8(v), true
 }

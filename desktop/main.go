@@ -18,7 +18,8 @@ import (
 
 func main() {
 	logger := log.New(os.Stdout, "[tomato-desktop] ", log.LstdFlags|log.Lmsgprefix)
-	rt := &desktopRuntime{}
+	frameless := useFramelessWindow(runtime.GOOS)
+	rt := &desktopRuntime{frameless: frameless}
 
 	rootCtx, cancelRoot := context.WithCancel(context.Background())
 	defer cancelRoot()
@@ -36,7 +37,8 @@ func main() {
 		Height:           820,
 		MinWidth:         420,
 		MinHeight:        560,
-		BackgroundColour: &options.RGBA{R: 255, G: 255, B: 255, A: 1},
+		Frameless:        frameless,
+		BackgroundColour: &options.RGBA{R: 255, G: 255, B: 255, A: 255},
 		Menu:             appMenu,
 		AssetServer: &assetserver.Options{
 			Handler: bridge.ReverseProxy(),
@@ -53,7 +55,6 @@ func main() {
 		},
 		Mac: &mac.Options{
 			TitleBar:             macTitleBar(),
-			Appearance:           mac.NSAppearanceNameAqua,
 			WebviewIsTransparent: false,
 			WindowIsTranslucent:  false,
 			About: &mac.AboutInfo{
@@ -64,12 +65,16 @@ func main() {
 		Windows: &windows.Options{
 			WebviewIsTransparent: false,
 			WindowIsTranslucent:  false,
-			Theme:                windows.Light,
+			Theme:                windows.SystemDefault,
 		},
 	})
 	if err != nil {
 		logger.Fatalf("桌面窗口启动失败: %v", err)
 	}
+}
+
+func useFramelessWindow(goos string) bool {
+	return goos != "darwin"
 }
 
 func macTitleBar() *mac.TitleBar {

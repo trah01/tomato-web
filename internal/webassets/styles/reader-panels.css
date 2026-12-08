@@ -1,0 +1,138 @@
+/* 阅读器设置浮层、快速搜索面板与侧滑账号抽屉样式 */
+.settings{
+  position:fixed; right:76px; top:50%; transform:translateY(-50%) scale(.96);
+  z-index:48; width:min(308px,calc(100vw - 84px)); background:var(--panel);
+  border:1px solid var(--line); border-radius:12px;
+  box-shadow:0 10px 40px rgba(0,0,0,.14);
+  padding:14px 16px 18px; opacity:0; pointer-events:none;
+  transition:opacity .18s, transform .18s;
+  max-height:80vh; overflow-y:auto;
+}
+.settings.show{opacity:1; pointer-events:auto; transform:translateY(-50%) scale(1)}
+.settings button{
+  border:1px solid var(--line); background:var(--card); color:var(--fg);
+  font:inherit; cursor:pointer;
+}
+.settings .st{font-size:13px; font-weight:600; margin:0 0 14px; display:flex; justify-content:space-between; align-items:center}
+.settings .st button{border:none; background:transparent; font-size:16px; padding:0 4px; color:var(--muted)}
+.settings .legal{
+  margin:12px 0 0; padding-top:10px; border-top:1px solid var(--line);
+  color:var(--muted); font-size:11px; text-align:center;
+}
+.settings .legal a{color:inherit; text-decoration:underline}
+.settings .legal a:hover{color:var(--accent)}
+.srow{margin-bottom:14px}
+.srow .lab{font-size:12px; color:var(--muted); margin-bottom:7px}
+.opts{display:flex; flex-wrap:wrap; gap:6px}
+.opts button{padding:5px 11px; font-size:12px; border-radius:6px; min-width:auto}
+.opts button.sel{background:var(--accent); color:#fff; border-color:var(--accent)}
+.font-upload{margin-top:8px}
+.font-status{margin:6px 0 0; font-size:11px; color:var(--muted); overflow-wrap:anywhere}
+.font-status:empty{display:none}
+.src-tag{font-size:11px; color:var(--muted); margin:-2px 0 10px}
+.theme-dots{display:flex; gap:8px}
+.theme-dots button{
+  width:30px; height:30px; border-radius:50%; padding:0; border:2px solid transparent;
+  min-width:auto;
+}
+.theme-dots button.sel{border-color:var(--accent)}
+.stepper{display:flex; align-items:center; gap:10px}
+.stepper button{width:32px; height:30px; padding:0; border-radius:6px; min-width:auto}
+.stepper .val{font-size:13px; min-width:34px; text-align:center}
+.switch{display:flex; align-items:center; justify-content:space-between; gap:10px}
+.switch .knob{
+  width:40px; height:22px; border-radius:11px; background:var(--line);
+  position:relative; cursor:pointer; transition:.2s; flex:0 0 auto; padding:0; border:none;
+}
+.switch .knob::after{
+  content:""; position:absolute; top:2px; left:2px; width:18px; height:18px;
+  border-radius:50%; background:#fff; transition:.2s;
+}
+.switch .knob[aria-checked="true"]{background:var(--accent)}
+.switch .knob[aria-checked="true"]::after{left:20px}
+
+/* ---- 搜索面板 ---- */
+.search-panel{position:fixed; inset:20px 0 auto 0; z-index:46; display:none}
+.search-panel.show{display:block}
+.search-panel .inner{
+  max-width:640px; margin:0 auto; background:var(--card);
+  border:1px solid var(--line); border-radius:10px;
+  box-shadow:0 12px 40px rgba(0,0,0,.16);
+  max-height:66vh; overflow-y:auto; padding:6px;
+}
+.search-row{display:flex; gap:8px; padding:10px 10px 6px}
+.search-row input{
+  flex:1; padding:9px 13px; border:1px solid var(--line); border-radius:8px;
+  background:var(--bg); color:var(--fg); font-size:14px; outline:none;
+}
+.search-row input:focus{border-color:var(--accent)}
+.sitem{padding:10px 12px; border-radius:7px; cursor:pointer; display:flex; gap:11px}
+.sitem:hover{background:rgba(232,86,42,.08)}
+.sitem img{width:40px; height:54px; object-fit:cover; border-radius:4px; background:var(--line)}
+.sitem .t{font-size:14px; font-weight:600; margin-bottom:3px}
+.sitem .a{font-size:12px; color:var(--muted)}
+.sitem .ab{
+  font-size:12px; color:var(--muted); margin-top:5px; line-height:1.5;
+  display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;
+}
+
+/* ---- 侧滑账号面板 ---- */
+.acct-mask{
+  position:fixed; inset:0; background:rgba(0,0,0,.34); z-index:60;
+  opacity:0; pointer-events:none; transition:.2s;
+}
+.acct-mask.show{opacity:1; pointer-events:auto}
+.acct{
+  position:fixed; top:0; right:0; bottom:0; width:min(92vw,380px); z-index:61;
+  background:var(--card); border-left:1px solid var(--line);
+  transform:translateX(100%); transition:transform .22s ease;
+  display:flex; flex-direction:column;
+}
+.acct.show{transform:translateX(0)}
+.acct-head{
+  display:flex; align-items:center; padding:14px 16px;
+  border-bottom:1px solid var(--line);
+}
+.acct-head strong{font-size:14px}
+.acct-close{
+  margin-left:auto; border:none; background:transparent; color:var(--muted);
+  font-size:20px; line-height:1; cursor:pointer; padding:0 4px;
+}
+.acct-close:hover{color:var(--accent)}
+.acct-body{padding:16px; overflow-y:auto; flex:1; font-size:13px; color:var(--fg)}
+.acct-user{display:flex; align-items:center; gap:11px; margin-bottom:16px}
+.acct-user img{width:44px; height:44px; border-radius:50%; object-fit:cover; background:var(--line)}
+.acct-user .nm{font-size:14px; font-weight:600}
+.acct-user .vip{
+  font-size:11px; color:var(--accent); background:rgba(232,86,42,.1);
+  padding:1px 6px; border-radius:4px; margin-left:6px;
+}
+.acct-tip{font-size:12px; color:var(--muted); line-height:1.7; margin:0 0 14px}
+.acct-body button{
+  width:100%; padding:9px 14px; font-size:13px; margin-bottom:9px;
+  border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--fg); cursor:pointer;
+}
+.acct-body button:hover:not(:disabled){border-color:var(--accent); color:var(--accent)}
+.acct-body button.primary{background:var(--accent); color:#fff; border-color:var(--accent)}
+.acct-body button.primary:hover:not(:disabled){opacity:.9; color:#fff}
+.acct-qr{text-align:center; margin:12px 0}
+.acct-qr img{width:180px; height:180px; border:1px solid var(--line); border-radius:10px; background:#fff}
+.acct-qr .st{margin-top:9px; font-size:12px; color:var(--muted)}
+.acct-shelf{list-style:none; margin:0; padding:0}
+.acct-shelf li{
+  display:flex; gap:10px; padding:10px 0; border-bottom:1px solid var(--line);
+  cursor:pointer; align-items:center;
+}
+.acct-shelf li:hover .bk-name{color:var(--accent)}
+.acct-shelf img{width:38px; height:52px; object-fit:cover; border-radius:4px; background:var(--line); flex:0 0 auto}
+.acct-shelf .bi{min-width:0; flex:1}
+.acct-shelf .bk-name{font-size:13px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; transition:.15s}
+.acct-shelf .bk-ch{font-size:11px; color:var(--muted); margin-top:3px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.acct-sec{font-size:12px; color:var(--muted); margin:16px 0 8px; font-weight:500}
+.acct-tape{
+  width:100%; min-height:70px; padding:9px; font-size:12px;
+  border:1px solid var(--line); border-radius:8px; background:var(--bg);
+  color:var(--fg); font-family:ui-monospace,Menlo,monospace; resize:vertical;
+  outline:none; margin-bottom:9px;
+}
+.acct-tape:focus{border-color:var(--accent)}

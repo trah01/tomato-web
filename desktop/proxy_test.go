@@ -104,3 +104,15 @@ func TestMacTitleBarHidden(t *testing.T) {
 		t.Fatalf("unexpected macTitleBar() = %+v, want transparent hidden-title full-size content", tb)
 	}
 }
+
+func TestUseFramelessWindowByOS(t *testing.T) {
+	if !useFramelessWindow("windows") {
+		t.Fatal("expected windows to use frameless window for custom titlebar")
+	}
+	if !useFramelessWindow("linux") {
+		t.Fatal("expected linux to use frameless window for custom titlebar")
+	}
+	if useFramelessWindow("darwin") {
+		t.Fatal("expected darwin to keep native hidden-titlebar inset traffic lights")
+	}
+}

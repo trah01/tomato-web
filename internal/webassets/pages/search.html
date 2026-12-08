@@ -168,62 +168,9 @@
   <div class="result-list" id="result-list" aria-live="polite"></div>
 </main>
 
+<script src="/client.js"></script>
 <script>
-const $ = s => document.querySelector(s);
-const FQ_COOKIE_KEY = "fq-fanqie-cookie";
-
-function el(tag, attrs, kids){
-  const n = document.createElement(tag);
-  if(attrs) for(const k in attrs){
-    if(k === "class") n.className = attrs[k];
-    else if(k === "text") n.textContent = attrs[k];
-    else if(k.startsWith("on")) n.addEventListener(k.slice(2), attrs[k]);
-    else n.setAttribute(k, attrs[k]);
-  }
-  if(kids != null){
-    if(Array.isArray(kids)) kids.forEach(c => c && n.appendChild(c));
-    else if(typeof kids === "string") n.textContent = kids;
-    else n.appendChild(kids);
-  }
-  return n;
-}
-
-function fmtNum(n){
-  n = Number(n) || 0;
-  if(n >= 100000000) return (n / 100000000).toFixed(1) + "亿";
-  if(n >= 10000) return (n / 10000).toFixed(1) + "万";
-  return String(n);
-}
-
-async function api(p, options){
-  const opts = Object.assign({}, options);
-  const headers = new Headers(opts.headers || {});
-  if(!headers.has("X-FQ-Cookie")){
-    const saved = localStorage.getItem(FQ_COOKIE_KEY);
-    if(saved) headers.set("X-FQ-Cookie", saved);
-  }
-  opts.headers = headers;
-  const r = await fetch(p, opts);
-  const j = await r.json().catch(() => ({error: "响应异常"}));
-  if(!r.ok) throw new Error(j.detail || j.error || ("HTTP " + r.status));
-  return j;
-}
-
-(function initTheme(){
-  const btn = $("#btn-theme"), root = document.documentElement;
-  function apply(theme){
-    root.dataset.theme = theme;
-    const label = theme === "dark" ? "切换到浅色模式" : "切换到深色模式";
-    btn.title = label;
-    btn.setAttribute("aria-label", label);
-  }
-  apply(localStorage.getItem("fq-theme") || "light");
-  btn.onclick = () => {
-    const next = root.dataset.theme === "dark" ? "light" : "dark";
-    apply(next);
-    localStorage.setItem("fq-theme", next);
-  };
-})();
+initPageThemeToggle("#btn-theme");
 
 const input = $("#q");
 const resultBar = $("#result-bar");

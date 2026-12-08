@@ -38,7 +38,7 @@ func passportQuery() url.Values {
 
 // LoginWithCookie 用浏览器复制的 Cookie 建立会话。
 func (a *Account) LoginWithCookie(ctx context.Context, raw string) (*UserInfo, error) {
-	raw = strings.TrimSpace(raw)
+	raw = cleanCookieRaw(raw)
 	if !strings.Contains(raw, "sessionid") {
 		return nil, fmt.Errorf("Cookie 中缺少 sessionid，请复制完整的一行")
 	}

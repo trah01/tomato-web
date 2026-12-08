@@ -49,6 +49,7 @@ type Config struct {
 	Logger   *log.Logger
 	OpenURL  func(string) error
 	QuitFunc func()
+	Window   WindowController
 }
 
 // App 封装完整的番茄阅读器 HTTP 服务，可由 cmd/server 或 Wails 桌面端复用。
@@ -82,6 +83,7 @@ type App struct {
 	desktop bool
 	updater *appupdate.Manager
 	openURL func(string) error
+	window  WindowController
 }
 
 // New 初始化核心状态（设置、设备池、字体映射、预取队列与更新器）。
@@ -130,19 +132,12 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 		}
 	}
 
-	settingsExists := false
-	if cfg.SettingsFile != "" {
-		if _, err := os.Stat(cfg.SettingsFile); err == nil {
-			settingsExists = true
-		}
-	}
-
-	// 1) 加载站点设置
+	// 1) 加载站点设置（桌面端单用户运行，固定将番茄账号凭据持久化至本地数据目录）
 	settings := sitesettings.New(cfg.SettingsFile)
 	if err := settings.Load(); err != nil {
 		return nil, fmt.Errorf("站点设置加载失败: %w", err)
 	}
-	if cfg.Desktop && !settingsExists {
+	if cfg.Desktop && settings.FanqieMode() != sitesettings.ModeServer {
 		_ = settings.SetFanqieMode(sitesettings.ModeServer)
 	}
 	view := settings.View()
@@ -229,6 +224,10 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 			QuitFunc: cfg.QuitFunc,
 		}),
 		openURL: cfg.OpenURL,
+		window:  cfg.Window,
+	}
+	if u := app.fanqie.Server().RestoreSaved(); u != nil {
+		logger.Printf("已从本地会话恢复番茄账号: %s", u.Name)
 	}
 
 	// 4) 应用签名渠道配置
@@ -334,6 +333,7 @@ func (s *App) routes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/app/update/install", s.handleUpdateInstall)
 	mux.HandleFunc("/api/app/update/status", s.handleUpdateStatus)
 	mux.HandleFunc("/api/app/open-url", s.handleOpenURL)
+	mux.HandleFunc("/api/app/window", s.handleWindow)
 
 	fileServer := http.FileServer(http.FS(webassets.StaticFS()))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {

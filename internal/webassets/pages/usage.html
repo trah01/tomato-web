@@ -10,6 +10,10 @@
     --accent:#c0392b; --soft:#faf8f4;
     --font:"PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;
   }
+  [data-theme="dark"]{
+    --bg:#16181c; --fg:#d8d4cd; --muted:#8c8781; --line:#2a2e34;
+    --accent:#ff7a4d; --soft:#1f2329;
+  }
   *{box-sizing:border-box}
   body{
     margin:0; padding:32px 24px 64px; background:var(--bg); color:var(--fg);
@@ -51,6 +55,7 @@
     --wails-draggable:drag;
   }
 </style>
+<script>try{let t=localStorage.getItem("fq-theme");if(!t&&JSON.parse(localStorage.getItem("fq-prefs-v2")||"{}").darkMode)t="dark";document.documentElement.dataset.theme=t||"light";}catch(e){}</script>
 </head>
 <body>
 <div class="mac-drag" aria-hidden="true"></div>

@@ -65,11 +65,83 @@
 }
 .set-progress-bar{height:100%; background:var(--accent); transition:width .2s ease}
 
-/* macOS 桌面端隐藏原生窗口标题栏（TitleBarHidden）后的顶栏拖拽与交通灯留白适配 */
-html[data-desktop-mac="1"] header{--wails-draggable:drag}
-html[data-desktop-mac="1"] header :is(a,button,input,select,textarea,label,[role="button"]){--wails-draggable:no-drag}
-html[data-desktop-mac="1"] header .hbar{
+/* 桌面端标题栏拖拽与平台窗口控制按钮适配（macOS 隐藏原生标题栏 / Windows & Linux 无框自定义标题栏） */
+html:is([data-desktop-mac="1"],[data-desktop-frameless="1"]) header{--wails-draggable:drag}
+html:is([data-desktop-mac="1"],[data-desktop-frameless="1"]) header :is(
+  a,button,input,select,textarea,label,[role="button"],.wps-menubar,.wps-ribbon,.vsc-tabbar,.desktop-win-controls
+){--wails-draggable:no-drag}
+
+html[data-desktop-mac="1"]:not([data-window-fullscreen="1"]) header .hbar{
   padding-left:max(24px,calc(86px - max(0px,(100vw - var(--max-w,1180px)) / 2)));
 }
-html[data-desktop-mac="1"]:not(.document-layout):not(.editor-layout) #topbar{padding-left:84px}
+html[data-desktop-mac="1"]:not([data-window-fullscreen="1"]):not(.document-layout):not(.editor-layout) #topbar{padding-left:84px}
 html[data-desktop-mac="1"] #top-hotzone{height:28px; --wails-draggable:drag}
+
+/* Windows / Linux 无框窗体（Frameless）Fluent 风格自定义标题栏与右上角控制按钮 */
+html[data-desktop-frameless="1"] #top-hotzone{height:18px; --wails-draggable:drag}
+html[data-desktop-frameless="1"].has-desktop-frameless-bar body{padding-top:48px}
+
+.desktop-frameless-bar{
+  position:fixed; top:0; left:0; right:0; z-index:50;
+  height:36px; background:var(--bg); color:var(--fg);
+  border-bottom:1px solid var(--line);
+  --wails-draggable:drag;
+}
+
+.desktop-win-controls{
+  position:absolute; top:0; right:0; z-index:5;
+  display:flex; align-items:stretch;
+  height:var(--win-ctrl-h,100%);
+  --wails-draggable:no-drag;
+}
+header .desktop-win-btn{
+  width:46px; height:100%; min-height:0; padding:0; margin:0;
+  border:0; border-radius:0; flex:0 0 46px;
+  background:transparent; color:var(--fg);
+  display:inline-grid; place-items:center;
+  cursor:pointer; user-select:none;
+  transition:background-color .12s ease,color .12s ease;
+  --wails-draggable:no-drag;
+}
+header .desktop-win-btn:hover:not(:disabled){
+  background:rgba(128,128,128,.16);
+  color:var(--fg);
+  border-color:transparent;
+}
+header .desktop-win-btn:active:not(:disabled){
+  background:rgba(128,128,128,.25);
+  color:var(--fg);
+  transform:none;
+}
+header .desktop-win-btn:focus-visible{
+  outline:2px solid var(--accent);
+  outline-offset:-2px;
+}
+header .desktop-win-btn.is-close:hover:not(:disabled){
+  background:#c42b1c;
+  color:#ffffff;
+}
+header .desktop-win-btn.is-close:active:not(:disabled){
+  background:#b12618;
+  color:#ffffff;
+}
+
+html[data-desktop-frameless="1"]:not([data-window-fullscreen="1"]) header .hbar{
+  padding-right:max(24px,calc(152px - max(0px,(100vw - var(--max-w,1180px)) / 2)));
+}
+html[data-desktop-frameless="1"]:not([data-window-fullscreen="1"]):not(.document-layout):not(.editor-layout) #topbar{
+  padding-right:150px;
+}
+@media (max-width:700px){
+  html[data-desktop-frameless="1"]:not([data-window-fullscreen="1"]) header .hbar{padding-right:146px}
+  html[data-desktop-frameless="1"]:not([data-window-fullscreen="1"]):not(.document-layout):not(.editor-layout) #topbar{padding-right:142px}
+}
+
+html[data-desktop-frameless="1"].document-layout .wps-traffic,
+html[data-desktop-frameless="1"].editor-layout .vsc-traffic{display:none}
+html[data-desktop-frameless="1"]:not([data-window-fullscreen="1"]).document-layout .wps-titlebar,
+html[data-desktop-frameless="1"]:not([data-window-fullscreen="1"]).editor-layout .vsc-titlebar{padding-right:146px}
+html[data-desktop-frameless="1"].document-layout .desktop-win-controls{--win-ctrl-h:var(--wps-r1-h)}
+html[data-desktop-frameless="1"].editor-layout .desktop-win-controls{--win-ctrl-h:var(--vsc-title-h)}
+
+html[data-window-fullscreen="1"] :is(.desktop-win-controls,.desktop-frameless-bar){display:none !important}

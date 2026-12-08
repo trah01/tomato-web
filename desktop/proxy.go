@@ -21,10 +21,15 @@ import (
 
 const desktopDirName = "TomatoReader"
 
-// desktopRuntime 持有 Wails 窗口运行期上下文，供 webapp 回调系统浏览器打开链接与退出应用。
+// desktopRuntime 持有 Wails 窗口运行期上下文，供 webapp 回调窗口控制、外部浏览器打开与退出应用。
 type desktopRuntime struct {
-	mu  sync.RWMutex
-	ctx context.Context
+	mu              sync.RWMutex
+	ctx             context.Context
+	frameless       bool
+	targetFS        bool
+	fsTransitionAt  time.Time
+	targetMax       bool
+	maxTransitionAt time.Time
 }
 
 func (r *desktopRuntime) SetContext(ctx context.Context) {
@@ -33,10 +38,114 @@ func (r *desktopRuntime) SetContext(ctx context.Context) {
 	r.mu.Unlock()
 }
 
-func (r *desktopRuntime) OpenURL(target string) error {
+func (r *desktopRuntime) context() context.Context {
 	r.mu.RLock()
-	ctx := r.ctx
+	defer r.mu.RUnlock()
+	return r.ctx
+}
+
+func (r *desktopRuntime) Frameless() bool {
+	return r.frameless
+}
+
+func (r *desktopRuntime) IsFullscreen() bool {
+	ctx := r.context()
+	if ctx == nil {
+		return false
+	}
+	r.mu.RLock()
+	target, at := r.targetFS, r.fsTransitionAt
 	r.mu.RUnlock()
+	if time.Since(at) < 700*time.Millisecond {
+		return target
+	}
+	return wailsruntime.WindowIsFullscreen(ctx)
+}
+
+func (r *desktopRuntime) SetFullscreen(on bool) bool {
+	ctx := r.context()
+	if ctx == nil {
+		return false
+	}
+	cur := r.IsFullscreen()
+	r.mu.Lock()
+	r.targetFS = on
+	r.fsTransitionAt = time.Now()
+	r.mu.Unlock()
+	if on && !cur {
+		wailsruntime.WindowFullscreen(ctx)
+	} else if !on && cur {
+		wailsruntime.WindowUnfullscreen(ctx)
+	}
+	return on
+}
+
+func (r *desktopRuntime) ToggleFullscreen() bool {
+	return r.SetFullscreen(!r.IsFullscreen())
+}
+
+func (r *desktopRuntime) IsMaximised() bool {
+	ctx := r.context()
+	if ctx == nil {
+		return false
+	}
+	r.mu.RLock()
+	target, at := r.targetMax, r.maxTransitionAt
+	r.mu.RUnlock()
+	if time.Since(at) < 400*time.Millisecond {
+		return target
+	}
+	return wailsruntime.WindowIsMaximised(ctx)
+}
+
+func (r *desktopRuntime) ToggleMaximise() bool {
+	ctx := r.context()
+	if ctx == nil {
+		return false
+	}
+	if r.IsFullscreen() {
+		r.SetFullscreen(false)
+		return false
+	}
+	next := !r.IsMaximised()
+	r.mu.Lock()
+	r.targetMax = next
+	r.maxTransitionAt = time.Now()
+	r.mu.Unlock()
+	wailsruntime.WindowToggleMaximise(ctx)
+	return next
+}
+
+func (r *desktopRuntime) Minimise() {
+	if ctx := r.context(); ctx != nil {
+		wailsruntime.WindowMinimise(ctx)
+	}
+}
+
+func (r *desktopRuntime) CloseWindow() {
+	r.Quit()
+}
+
+func (r *desktopRuntime) SetDarkTheme(dark bool) {
+	ctx := r.context()
+	if ctx == nil {
+		return
+	}
+	if dark {
+		wailsruntime.WindowSetDarkTheme(ctx)
+	} else {
+		wailsruntime.WindowSetLightTheme(ctx)
+	}
+}
+
+func (r *desktopRuntime) SetBackground(red, green, blue uint8) {
+	if ctx := r.context(); ctx != nil {
+		wailsruntime.WindowSetBackgroundColour(ctx, red, green, blue, 255)
+	}
+}
+
+func (r *desktopRuntime) OpenURL(target string) error {
+	ctx := r.context()
 	if ctx == nil {
 		return errors.New("桌面窗口尚未就绪")
 	}
@@ -45,10 +154,7 @@ func (r *desktopRuntime) OpenURL(target string) error {
 }
 
 func (r *desktopRuntime) Quit() {
-	r.mu.RLock()
-	ctx := r.ctx
-	r.mu.RUnlock()
-	if ctx != nil {
+	if ctx := r.context(); ctx != nil {
 		wailsruntime.Quit(ctx)
 		return
 	}
@@ -84,6 +190,7 @@ func startLocalBridge(ctx context.Context, logger *log.Logger, rt *desktopRuntim
 		Logger:         logger,
 		OpenURL:        rt.OpenURL,
 		QuitFunc:       rt.Quit,
+		Window:         rt,
 	})
 	if err != nil {
 		return nil, err
